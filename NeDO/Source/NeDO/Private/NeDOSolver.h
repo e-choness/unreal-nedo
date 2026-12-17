@@ -48,11 +48,12 @@ struct FNeDOModel
 	TArray<FUintVector4> Faces;         // i, j, k, area (float bits)
 	TArray<FVector4f> FaceDm;           // inverse of the rest shape: 00, 10, 01, 11
 	TArray<FUintVector4> Hinges;        // opposite corners, then the shared edge
-	TArray<float> HingeWeight;          // edge_ke * rest length
+	TArray<FVector2f> HingeWeight;      // edge_ke * rest length, and the angle the hinge rests at
 	TArray<uint32> FaceStart, FaceItems, HingeStart, HingeItems, GraphStart, GraphItems;
 
 	/** Builds the model in NeDO's frame; Density in kg/m², BendingStiffness as edge_ke. */
-	static TSharedRef<FNeDOModel> Build(const FClothPhysicalMeshData& Mesh, const FVector& Origin, float Density, float BendingStiffness, float PinDistance);
+	/** Centre: a point near the cloth in the mesh's space, which the rest shape is measured from (float precision). */
+	static TSharedRef<FNeDOModel> Build(const FClothPhysicalMeshData& Mesh, const FVector3f& Centre, float Density, float BendingStiffness, float PinDistance);
 };
 
 /** A shape the cloth rests on: a sphere, a capsule or a box, in NeDO's frame. */

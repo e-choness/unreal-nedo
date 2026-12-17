@@ -59,10 +59,15 @@ void FNeDOSimulation::CreateActor(USkeletalMeshComponent* InOwnerComponent, cons
 	if (const FPointWeightMap* const Distances = A.Mesh.FindWeightMap(EWeightMapTargetCommon::MaxDistance))
 		for (float D : Distances->Values) A.MaxDistance = FMath::Max(A.MaxDistance, D);
 
-	// The solver works around the reference bone's place when the cloth was made.
+	// The solver works around the cloth's own middle where it was made: a cloth whose points lie far from its bone
+	// (a prop baked in world space, its component at the world's origin) would otherwise be solved hundreds of metres
+	// out, where a float keeps only tens of microns, and a hem's millimetre edges shake with the rounding.
 	const TArray<FTransform>& Bones = InOwnerComponent->GetComponentSpaceTransforms();
 	const FTransform Reference = Bones.IsValidIndex(A.ReferenceBone) ? Bones[A.ReferenceBone] * InOwnerComponent->GetComponentTransform() : InOwnerComponent->GetComponentTransform();
-	A.Cloth = FNeDOSolver::Get().Add(FNeDOModel::Build(A.Mesh, Reference.GetLocation(), Density, Config->BendingStiffness, Config->PinDistance), Reference.GetLocation());
+	FBox3f Extent(ForceInit);
+	for (const FVector3f& P : A.Mesh.Vertices) Extent += P;
+	const FVector3f Centre = Extent.IsValid ? Extent.GetCenter() : FVector3f::ZeroVector;
+	A.Cloth = FNeDOSolver::Get().Add(FNeDOModel::Build(A.Mesh, Centre, Density, Config->BendingStiffness, Config->PinDistance), Reference.TransformPosition(FVector(Centre)));
 
 	// The physics asset's bodies, as Chaos takes them: spheres, capsules, tapered capsules (as capsules) and boxes.
 	const USkeletalMesh* const Mesh = InOwnerComponent->GetSkeletalMeshAsset();
@@ -192,8 +197,15 @@ void FNeDOSimulation::Simulate_AnyThread(const IClothingSimulationContext* InCon
 	for (FActor& A : Actors)
 	{
 		if (!A.Cloth) continue;
-		TArray<FVector3f> World, Normals;
-		ClothingMeshUtils::SkinPhysicsMesh(A.BoneMap, A.Mesh, ToWorld, C->RefToLocals.GetData(), C->RefToLocals.Num(), World, Normals);
+		// Skinned in component space (SkinPhysicsMesh expresses its result in the space it is given, the inverse of a
+		// transform applied), then taken to the world in double: a prop far from the origin keeps its millimetres.
+		TArray<FVector3f> Local, Normals;
+		ClothingMeshUtils::SkinPhysicsMesh(A.BoneMap, A.Mesh, FTransform::Identity, C->RefToLocals.GetData(), C->RefToLocals.Num(), Local, Normals);
+		FTransform Placed = ToWorld;
+		Placed.SetScale3D(FVector::OneVector); // the skinning matrices carry the component's scale
+		TArray<FVector> World;
+		World.SetNumUninitialized(Local.Num());
+		for (int32 I = 0; I < Local.Num(); ++I) { World[I] = Placed.TransformPosition(FVector(Local[I])); Normals[I] = FVector3f(Placed.TransformVectorNoScale(FVector(Normals[I]))); }
 		FTransform Reference = C->BoneTransforms.IsValidIndex(A.ReferenceBone) ? C->BoneTransforms[A.ReferenceBone] * ToWorld : ToWorld;
 		Reference.SetScale3D(FVector::OneVector);
 
@@ -205,7 +217,7 @@ void FNeDOSimulation::Simulate_AnyThread(const IClothingSimulationContext* InCon
 		const FVector& Origin = A.Cloth->Origin;
 		for (int32 I = 0; I < World.Num(); ++I)
 		{
-			const FVector P(World[I]);
+			const FVector& P = World[I];
 			Frame.Anim[I] = NeDOSpace::ToSim(P, Origin);
 			A.AnimLocal[I] = FVector3f(Reference.InverseTransformPosition(P));
 			A.AnimNormals[I] = FVector3f(Reference.InverseTransformVectorNoScale(FVector(Normals[I])));
@@ -303,14 +315,15 @@ void FNeDOSimulation::AppendSimulationData(TMap<int32, FClothSimulData>& InOutDa
 			}
 			if (CVarStats.GetValueOnGameThread() && GFrameCounter % 30 == 0)
 			{
-				float Far = 0, Sum = 0;
+				float Far = 0, Sum = 0, Facing = 0;
 				for (int32 I = 0; I < A.AnimLocal.Num(); ++I)
 				{
 					const float D = FVector3f::Dist(Data.Positions[I], A.AnimLocal[I]);
 					Far = FMath::Max(Far, D);
 					Sum += D;
+					Facing += Data.Normals[I] | A.AnimNormals[I];
 				}
-				UE_LOG(LogTemp, Display, TEXT("NeDO stats: %s %.2f cm farthest, %.2f mean"), *GetNameSafe(OwnerComponent->GetSkeletalMeshAsset()), Far, Sum / A.AnimLocal.Num());
+				UE_LOG(LogTemp, Display, TEXT("NeDO stats: %s %.2f cm farthest, %.2f mean, normals %.2f"), *GetNameSafe(OwnerComponent->GetSkeletalMeshAsset()), Far, Sum / A.AnimLocal.Num(), Facing / A.AnimLocal.Num());
 			}
 		}
 		else

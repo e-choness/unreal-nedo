@@ -58,7 +58,7 @@ StructuredBuffer<uint> Items;           // face << 2 | corner, hinge << 2 | slot
 StructuredBuffer<uint4> Faces;          // i, j, k, area
 StructuredBuffer<float4> FaceDm;        // the rest shape's inverse: 00, 10, 01, 11
 StructuredBuffer<uint4> Hinges;         // the two opposite corners, then the shared edge
-StructuredBuffer<float> HingeWeight;
+StructuredBuffer<float2> HingeWeight;    // weight, rest angle
 StructuredBuffer<float4> Anim;          // per vertex: the animated position at the frame's start, then at its end
 StructuredBuffer<float4> Shapes;        // per collider: three float4 before the frame, three after (see Shape)
 StructuredBuffer<float> Weights;
@@ -212,8 +212,10 @@ float3 HingeGradient(uint Hinge, uint Slot)
 	const float3 N1 = First / Al, N2 = Second / Bl, Tangent = Edge / El;
 	const float3 Cr = cross(N1, N2);
 	const float Cosine = dot(N1, N2), Sine = dot(Tangent, Cr);
-	const float Angle = atan2(Sine, Cosine);
-	const float Scale = HingeWeight[Hinge] * Angle / (Cosine * Cosine + Sine * Sine);
+	const float2 Weight = HingeWeight[Hinge];
+	float Angle = atan2(Sine, Cosine) - Weight.y;
+	Angle -= 6.28318531 * round(Angle * .159154943); // the shorter way round
+	const float Scale = Weight.x * Angle / (Cosine * Cosine + Sine * Sine);
 	const float Dc = -Sine * Scale, Ds = Cosine * Scale;
 	const float3 G1 = NormalDerivative(N1, Al, Dc * N2 + Ds * cross(N2, Tangent));
 	const float3 G2 = NormalDerivative(N2, Bl, Dc * N1 + Ds * cross(Tangent, N1));
@@ -297,7 +299,8 @@ void GradientCS(uint V : SV_DispatchThreadID)
 		const float Along = dot(Relative, N);
 		G += .5 * 1.225 * C.Drag * Area * Along * abs(Along) * N;
 	}
-	Set(V, S_RAW, G);
+	// A force that is not a number (a crushed triangle) must not spread through the cloth's shared step scale.
+	Set(V, S_RAW, all(isfinite(G)) ? G : 0);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -540,6 +543,7 @@ void ApplyCS(uint V : SV_DispatchThreadID)
 	if (Skip(C) || !(Info.x & F_VALID)) return;
 	const float3 Current = Get(V, S_CAND);
 	float3 Move = (Info.x & F_PINNED) ? lerp(Anim[V * 2].xyz, Anim[V * 2 + 1].xyz, Alpha) - Current : ClothState[Cloth * 2 + 1].xyz * Get(V, S_DIR);
+	if (!all(isfinite(Move))) Move = 0;
 	const float Length = length(Move), Reach = exp(C.MaxLog);
 	if (!(Info.x & F_PINNED) && Length > Reach) Move *= Reach / Length;
 	Set(V, S_LASTG, Get(V, S_RAW));
@@ -555,7 +559,16 @@ void EndStepCS(uint V : SV_DispatchThreadID)
 	const uint4 Info = VertexInfo[V];
 	const FCloth C = Cloths[Info.x & CLOTH_MASK];
 	if (!(C.Flags & C_ACTIVE) || !(Info.x & F_VALID)) return;
-	const float3 X = Get(V, S_X), Candidate = Get(V, S_CAND);
+	const float3 X = Get(V, S_X);
+	float3 Candidate = Get(V, S_CAND);
+	// Max Distance holds as Chaos holds it: as a limit on the step's result, and not only as the energy the iterations
+	// see. Applied between iterations it fought the network's own steps; here the velocity follows the held point.
+	if (!(Info.x & F_PINNED) && C.MaxDistanceK > 0)
+	{
+		const float3 Home = lerp(Anim[V * 2].xyz, Anim[V * 2 + 1].xyz, Alpha), Away = Candidate - Home;
+		const float Distance = length(Away), Limit = VertexData[V].y;
+		if (Distance > Limit) { Candidate = Home + Away * (Limit / Distance); Set(V, S_CAND, Candidate); }
+	}
 	Set(V, S_PV, Get(V, S_V));
 	Set(V, S_V, (Candidate - X) / Dt);
 	Set(V, S_X, Candidate);
@@ -574,5 +587,6 @@ void OutputCS(uint V : SV_DispatchThreadID)
 		Normal += cross(Get(F.y, S_X) - Get(F.x, S_X), Get(F.z, S_X) - Get(F.x, S_X));
 	}
 	Output[V * 2] = float4(Get(V, S_X), 1);
+	// Simulation space swaps y and z of Unreal's, a mirror, so this winding's normal is Unreal's own (clockwise) one.
 	Output[V * 2 + 1] = float4(Normal / max(length(Normal), 1e-12), 0);
 }

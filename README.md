@@ -18,6 +18,12 @@ Macklin, Chen, 2026) inside Unreal's clothing system, next to Chaos Cloth.
   membrane, dihedral bending, body contact with friction) is minimised by NeDO's pretrained graph network instead of
   Newton or XPBD iterations, which keeps stiff, inextensible fabric stable in few iterations. Chaos' animation
   constraint (Max Distance) and its air drag enter the potential as two more terms the optimizer minimises.
+- **Between the two**: Max Distance is also held as Chaos holds it, as a hard limit on each substep's result, so a
+  point the network overshoots is brought back before its velocity is taken. Bending rests at the angle the cloth was
+  drawn with (Chaos' rest angles), not flat as in NeDO's training garments, so a hem or a fold keeps its shape. A
+  triangle crushed to a sliver is left out of the model, and a force that is not a number is dropped, so one bad
+  triangle in an imported mesh cannot spread through the cloth. Each cloth is solved around its own middle, so a prop
+  far from the world's origin keeps millimetre precision.
 
 **How it runs**
 
@@ -46,7 +52,7 @@ Macklin, Chen, 2026) inside Unreal's clothing system, next to Chaos Cloth.
 2. Make clothing data on a skeletal mesh as usual and paint its Max Distance, then add a `NeDO Cloth Config` to the
    clothing asset's configs. In C++, `NeDOCloth::Make` (module NeDOEditor) does all of this for a section, binding
    it as the Skeletal Mesh Editor does; with `MaxVertices` it first simplifies the section (GeometryProcessing's
-   quadric edge collapse, open edges kept), as the solver's cost follows the vertices. `NeDOCloth::MakeBodies` makes
+   quadric edge collapse, open edges kept), as the solver's cost follows the vertices, as the solver's cost follows the vertices. `NeDOCloth::MakeBodies` makes
    the physics asset of boxes, spheres and capsules a cloth rests on.
 3. Console: `nedo.Enable 0|1` (taken as cloth is recreated), `nedo.Iterations N` (overrides every cloth), `nedo.Log 1`
    (cloths, awake vertices, substeps), `nedo.Stats 1` (how far each cloth hangs from its rest pose).
@@ -61,13 +67,13 @@ Macklin, Chen, 2026) inside Unreal's clothing system, next to Chaos Cloth.
 |---|---|---|
 | 0.01 s | −0.801, 1.051, 1.000 | −0.801, 1.051, 1.000 |
 | 0.11 s | −0.859, 1.214, 1.014 | −0.860, 1.212, 1.014 |
-| 0.41 s | −0.866, 1.255, 1.015 | −0.870, 1.267, 1.016 |
-| 0.81 s | −0.830, 1.263, 1.009 | −0.833, 1.261, 1.009 |
-| 1.11 s | −0.830, 1.326, 1.014 | −0.826, 1.324, 1.013 |
-| 2.00 s | −0.784, 1.329, 1.008 | −0.765, 1.331, 1.008 |
+| 0.41 s | −0.866, 1.255, 1.015 | −0.871, 1.267, 1.016 |
+| 0.81 s | −0.830, 1.263, 1.009 | −0.835, 1.269, 1.010 |
+| 1.11 s | −0.830, 1.326, 1.014 | −0.824, 1.329, 1.014 |
+| 2.00 s | −0.784, 1.329, 1.008 | −0.776, 1.338, 1.008 |
 
 (Towel 0.5 × 0.8 m, 240 vertices, top row swept 0.25·sin 4t m; 1/120 s, 10 iterations. Both: `truth.py <pt> 0.0083333 10 2`
-and `nedo.Test 0.0083333 10 2`, run with no other NeDO cloth in the scene, as the solver steps all cloth together at
+and `nedo.Test 0.0083333 10 2`, run with no other NeDO cloth in the scene (`nedo.Enable 0`), as the solver steps all cloth together at
 the frame's pace. They part slowly as float rounding differs, as two runs of a chaotic system do.)
 
 **Cost** (GeForce RTX 4080, D3D12, 10 iterations): `nedo.Test 0.0083333 10 3 100`, a hundred towels (24,000 vertices) in one

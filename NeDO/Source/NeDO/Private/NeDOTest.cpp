@@ -115,7 +115,7 @@ FAutoConsoleCommand TestCommand(TEXT("nedo.Test"), TEXT("NeDO: steps Extras/trut
 				Seen.Add(uint64(FMath::Min(P, Q)) << 32 | FMath::Max(P, Q), &bAlready);
 				if (!bAlready) T.Edges.Add(FIntPoint(P, Q));
 			}
-		const TSharedRef<const FNeDOModel> Model = FNeDOModel::Build(Mesh, FVector::ZeroVector, .2f, .001f, .1f);
+		const TSharedRef<const FNeDOModel> Model = FNeDOModel::Build(Mesh, FVector3f::ZeroVector, .2f, .001f, .1f);
 		T.Cloth = FNeDOSolver::Get().Add(Model, FVector::ZeroVector);
 		for (int32 K = 1; K < (Args.Num() > 3 ? FCString::Atoi(*Args[3]) : 1); ++K) T.Copies.Add(FNeDOSolver::Get().Add(Model, FVector::ZeroVector));
 		T.Handle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([](float Delta) { return GTest && GTest->Tick(Delta); }));

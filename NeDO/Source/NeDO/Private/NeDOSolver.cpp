@@ -55,7 +55,7 @@ BEGIN_SHADER_PARAMETER_STRUCT(FNeDOParameters, )
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, Faces)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, FaceDm)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, Hinges)
-	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float>, HingeWeight)
+	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float2>, HingeWeight)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, Anim)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, Shapes)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float>, Weights)
@@ -107,14 +107,14 @@ FNeDOMaterial FNeDOMaterial::From(const UNeDOClothConfig& Config, float GravityS
 	return M;
 }
 
-TSharedRef<FNeDOModel> FNeDOModel::Build(const FClothPhysicalMeshData& Mesh, const FVector& Origin, float Density, float BendingStiffness, float PinDistance)
+TSharedRef<FNeDOModel> FNeDOModel::Build(const FClothPhysicalMeshData& Mesh, const FVector3f& Centre, float Density, float BendingStiffness, float PinDistance)
 {
 	TSharedRef<FNeDOModel> M = MakeShared<FNeDOModel>();
 	const int32 N = Mesh.Vertices.Num();
 	M->Vertices = N;
 	TArray<FVector3f> Rest;
 	Rest.SetNumUninitialized(N);
-	for (int32 I = 0; I < N; ++I) Rest[I] = FVector3f(Mesh.Vertices[I].X, Mesh.Vertices[I].Z, Mesh.Vertices[I].Y) * .01f;
+	for (int32 I = 0; I < N; ++I) { const FVector3f P = Mesh.Vertices[I] - Centre; Rest[I] = FVector3f(P.X, P.Z, P.Y) * .01f; }
 
 	const FPointWeightMap* Distances = Mesh.FindWeightMap(EWeightMapTargetCommon::MaxDistance);
 	M->Mass.Init(0, N);
@@ -127,7 +127,8 @@ TSharedRef<FNeDOModel> FNeDOModel::Build(const FClothPhysicalMeshData& Mesh, con
 		M->MaxDistance[I] = D * .01f;
 	}
 
-	// Triangles with their rest shape (ModelBuilder._build_geometry); degenerate ones are left out.
+	// Triangles with their rest shape (ModelBuilder._build_geometry). Degenerate ones are left out, and slivers too: a
+	// triangle whose area is tiny beside its longest edge has a near-singular rest shape and forces without bound.
 	TArray<TArray<uint32>> VertexFaces;
 	VertexFaces.SetNum(N);
 	TMap<uint64, TArray<TPair<int32, uint32>, TInlineAllocator<2>>> Edges;
@@ -136,7 +137,8 @@ TSharedRef<FNeDOModel> FNeDOModel::Build(const FClothPhysicalMeshData& Mesh, con
 		const uint32 I = Mesh.Indices[T], J = Mesh.Indices[T + 1], K = Mesh.Indices[T + 2];
 		const FVector3f First = Rest[J] - Rest[I], Second = Rest[K] - Rest[I], Cross = First ^ Second;
 		const float Area = .5f * Cross.Size();
-		if (Area <= 1e-12f) continue;
+		const float Longest = FMath::Max3(First.SizeSquared(), Second.SizeSquared(), (Rest[K] - Rest[J]).SizeSquared());
+		if (Area <= 1e-12f || Area < .02f * Longest) continue;
 		const FVector3f B0 = First.GetSafeNormal(), B1 = (Cross.GetSafeNormal() ^ B0).GetSafeNormal();
 		// dm = [[b0.e1, b0.e2], [b1.e1, b1.e2]], stored as its inverse
 		const float A = B0 | First, B = B0 | Second, C = B1 | First, D = B1 | Second, Det = A * D - B * C;
@@ -152,6 +154,14 @@ TSharedRef<FNeDOModel> FNeDOModel::Build(const FClothPhysicalMeshData& Mesh, con
 		}
 	}
 	for (int32 I = 0; I < N; ++I) if (M->Mass[I] <= 0) M->Pinned[I] = true; // in no triangle: nothing to simulate
+	if (UE_LOG_ACTIVE(LogNeDO, Verbose))
+	{
+		float Lightest = TNumericLimits<float>::Max(), Shortest = TNumericLimits<float>::Max();
+		int32 Pins = 0;
+		for (int32 I = 0; I < N; ++I) { Pins += M->Pinned[I]; if (M->Mass[I] > 0) Lightest = FMath::Min(Lightest, M->Mass[I]); }
+		for (const FUintVector4& F : M->Faces) for (int32 C = 0; C < 3; ++C) Shortest = FMath::Min(Shortest, (Rest[F[C]] - Rest[F[(C + 1) % 3]]).Size());
+		UE_LOG(LogNeDO, Verbose, TEXT("NeDO model: %d vertices, %d pinned, %d of %d triangles, shortest edge %.2f mm, lightest point %.3g g"), N, Pins, M->Faces.Num(), Mesh.Indices.Num() / 3, Shortest * 1000, Lightest * 1000);
+	}
 
 	// Hinges on edges shared by two triangles, and the mesh graph the network averages over (itself included).
 	TArray<TArray<uint32>> VertexHinges, Neighbours;
@@ -165,7 +175,10 @@ TSharedRef<FNeDOModel> FNeDOModel::Build(const FClothPhysicalMeshData& Mesh, con
 		Neighbours[J].Add(I);
 		if (E.Value.Num() != 2) continue;
 		const int32 Hinge = M->Hinges.Add(FUintVector4(E.Value[0].Value, E.Value[1].Value, I, J));
-		M->HingeWeight.Add(BendingStiffness * (Rest[J] - Rest[I]).Size());
+		// NeDO bends towards flat; a mesh that is drawn folded (a hem, a towel's two faces) bends towards its fold, as in Chaos.
+		const FVector3f X0 = Rest[E.Value[0].Value], X1 = Rest[E.Value[1].Value], X2 = Rest[I], X3 = Rest[J];
+		const FVector3f N1 = ((X2 - X0) ^ (X3 - X0)).GetSafeNormal(), N2 = ((X3 - X1) ^ (X2 - X1)).GetSafeNormal(), Tangent = (X3 - X2).GetSafeNormal();
+		M->HingeWeight.Add(FVector2f(BendingStiffness * (X3 - X2).Size(), FMath::Atan2(Tangent | (N1 ^ N2), N1 | N2)));
 		const uint32 Corners[4] = { E.Value[0].Value, E.Value[1].Value, I, J };
 		for (uint32 Slot = 0; Slot < 4; ++Slot) VertexHinges[Corners[Slot]].Add(uint32(Hinge) << 2 | Slot);
 	}
@@ -280,7 +293,7 @@ void FNeDOGPU::Layout(FRDGBuilder& Graph, const TArray<FEntry>& Entries)
 	TArray<FVector4f> Data, Dm;
 	TArray<uint32> FaceItems, HingeItems, GraphItems;
 	TArray<FUintVector4> AllFaces, AllHinges;
-	TArray<float> AllHingeWeights;
+	TArray<FVector2f> AllHingeWeights;
 	NumVertices = 0;
 	for (int32 C = 0; C < Entries.Num(); ++C)
 	{
@@ -336,7 +349,7 @@ void FNeDOGPU::Layout(FRDGBuilder& Graph, const TArray<FEntry>& Entries)
 	Upload(Faces, TEXT("NeDO.Faces"), 16, AllFaces.Num(), AllFaces.GetData());
 	Upload(FaceDm, TEXT("NeDO.FaceDm"), 16, Dm.Num(), Dm.GetData());
 	Upload(Hinges, TEXT("NeDO.Hinges"), 16, AllHinges.Num(), AllHinges.GetData());
-	Upload(HingeWeight, TEXT("NeDO.HingeWeight"), 4, AllHingeWeights.Num(), AllHingeWeights.GetData());
+	Upload(HingeWeight, TEXT("NeDO.HingeWeight"), 8, AllHingeWeights.Num(), AllHingeWeights.GetData());
 
 	// The state of cloths that stay over moves to their new place; new cloths start from their animation.
 	const FRDGBufferRef NewState = Graph.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(16, FMath::Max(NumVertices, Block) * StateStride), TEXT("NeDO.State"));
