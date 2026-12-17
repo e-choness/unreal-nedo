@@ -11,6 +11,7 @@
 		{ "Name": "NeDOEditor", "Type": "Editor", "LoadingPhase": "Default" }
 	],
 	"Plugins": [
-		{ "Name": "ChaosCloth", "Enabled": true }
+		{ "Name": "ChaosCloth", "Enabled": true },
+		{ "Name": "GeometryProcessing", "Enabled": true }
 	]
 }

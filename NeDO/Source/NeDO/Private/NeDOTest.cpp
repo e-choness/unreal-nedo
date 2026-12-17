@@ -13,6 +13,7 @@ namespace
 struct FTowelTest
 {
 	TSharedPtr<FNeDOCloth, ESPMode::ThreadSafe> Cloth;
+	TArray<TSharedPtr<FNeDOCloth, ESPMode::ThreadSafe>> Copies; // more towels beside it, to measure the cost
 	TArray<FVector3f> Rest;
 	TArray<FIntPoint> Edges;
 	TArray<int32> Pins;
@@ -38,6 +39,7 @@ struct FTowelTest
 			Frame.Material.Slope = (Frame.Material.Bulk * (1e-10f - 1.f) - Mu) / 2e-10f;
 			Frame.DeltaSeconds = Dt;
 			Frame.bReset = Step == 0;
+			for (const auto& Copy : Copies) { FNeDOFrame Same = Frame; Copy->Submit(MoveTemp(Same)); }
 			Cloth->Submit(MoveTemp(Frame));
 			if (Step == 0) FirstFrame = GFrameCounter;
 			++Step;
@@ -64,6 +66,7 @@ struct FTowelTest
 			{
 				UE_LOG(LogTemp, Display, TEXT("NeDOTest: done"));
 				Cloth.Reset();
+				Copies.Reset();
 				return false;
 			}
 		}
@@ -73,7 +76,7 @@ struct FTowelTest
 
 TUniquePtr<FTowelTest> GTest;
 
-FAutoConsoleCommand TestCommand(TEXT("nedo.Test"), TEXT("NeDO: steps Extras/truth.py's towel on the GPU solver: nedo.Test [dt] [iterations] [seconds]"),
+FAutoConsoleCommand TestCommand(TEXT("nedo.Test"), TEXT("NeDO: steps Extras/truth.py's towel on the GPU solver: nedo.Test [dt] [iterations] [seconds] [towels]"),
 	FConsoleCommandWithArgsDelegate::CreateLambda([](const TArray<FString>& Args)
 	{
 		GTest = MakeUnique<FTowelTest>();
@@ -112,7 +115,9 @@ FAutoConsoleCommand TestCommand(TEXT("nedo.Test"), TEXT("NeDO: steps Extras/trut
 				Seen.Add(uint64(FMath::Min(P, Q)) << 32 | FMath::Max(P, Q), &bAlready);
 				if (!bAlready) T.Edges.Add(FIntPoint(P, Q));
 			}
-		T.Cloth = FNeDOSolver::Get().Add(FNeDOModel::Build(Mesh, FVector::ZeroVector, .2f, .001f, .1f), FVector::ZeroVector);
+		const TSharedRef<const FNeDOModel> Model = FNeDOModel::Build(Mesh, FVector::ZeroVector, .2f, .001f, .1f);
+		T.Cloth = FNeDOSolver::Get().Add(Model, FVector::ZeroVector);
+		for (int32 K = 1; K < (Args.Num() > 3 ? FCString::Atoi(*Args[3]) : 1); ++K) T.Copies.Add(FNeDOSolver::Get().Add(Model, FVector::ZeroVector));
 		T.Handle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([](float Delta) { return GTest && GTest->Tick(Delta); }));
 		UE_LOG(LogTemp, Display, TEXT("NeDOTest: towel of %d vertices, dt %.4f, %d iterations, %d steps"), T.Rest.Num(), T.Dt, T.Iterations, T.Steps);
 	}));

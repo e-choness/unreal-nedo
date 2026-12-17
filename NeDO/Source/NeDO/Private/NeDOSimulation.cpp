@@ -87,6 +87,8 @@ void FNeDOSimulation::FillContextAndPrepareTick(const USkeletalMeshComponent* In
 		for (const FVector& View : World->ViewLocationsRenderedLastFrame)
 			Context->ViewDistance = FMath::Min<float>(Context->ViewDistance, FMath::Max(0., FVector::Dist(View, Here) - InComponent->Bounds.SphereRadius));
 	}
+	Context->bSeen = InComponent->WasRecentlyRendered(.5f);
+	Context->External = External;
 	if (bForceTeleportResetOnly) ForceClothNextUpdateTeleportAndReset_AnyThread();
 }
 
@@ -94,6 +96,30 @@ bool FNeDOSimulation::ShouldSimulateLOD(int32 OwnerLODIndex) const
 {
 	for (const FActor& A : Actors) if (A.MeshLod == OwnerLODIndex) return true;
 	return false;
+}
+
+void FNeDOSimulation::AddExternalCollisions(const FClothCollisionData& InData)
+{
+	// Spheres joined in pairs are capsules (a limb of a character lent by AddClothCollisionSource); the rest are spheres.
+	// Each is kept in component space: A = centre (or one end) and radius, B = the other end and the kind.
+	TBitArray<> Joined(false, InData.Spheres.Num());
+	for (const FClothCollisionPrim_SphereConnection& Pair : InData.SphereConnections)
+	{
+		if (!InData.Spheres.IsValidIndex(Pair.SphereIndices[0]) || !InData.Spheres.IsValidIndex(Pair.SphereIndices[1])) continue;
+		const FClothCollisionPrim_Sphere &P = InData.Spheres[Pair.SphereIndices[0]], &Q = InData.Spheres[Pair.SphereIndices[1]];
+		FNeDOShape& S = External.AddDefaulted_GetRef();
+		S.A = FVector4f(FVector3f(P.LocalPosition), FMath::Max(P.Radius, Q.Radius));
+		S.B = FVector4f(FVector3f(Q.LocalPosition), float(FNeDOShape::Capsule));
+		Joined[Pair.SphereIndices[0]] = true;
+		Joined[Pair.SphereIndices[1]] = true;
+	}
+	for (int32 I = 0; I < InData.Spheres.Num(); ++I)
+	{
+		if (Joined[I]) continue;
+		FNeDOShape& S = External.AddDefaulted_GetRef();
+		S.A = FVector4f(FVector3f(InData.Spheres[I].LocalPosition), InData.Spheres[I].Radius);
+		S.B = FVector4f(FVector3f(InData.Spheres[I].LocalPosition), float(FNeDOShape::Sphere));
+	}
 }
 
 void FNeDOSimulation::ForceClothNextUpdateTeleportAndReset_AnyThread()
@@ -160,13 +186,22 @@ void FNeDOSimulation::Simulate_AnyThread(const IClothingSimulationContext* InCon
 			}
 		}
 
+		// Lent bodies, from component space.
+		for (const FNeDOShape& K : C->External)
+		{
+			FNeDOShape& S = Frame.Shapes.AddDefaulted_GetRef();
+			const float Radius = K.A.W * float(ToWorld.GetMaximumAxisScale()) * .01f;
+			S.A = FVector4f(NeDOSpace::ToSim(ToWorld.TransformPosition(FVector(FVector3f(K.A))), Origin), Radius);
+			S.B = FVector4f(NeDOSpace::ToSim(ToWorld.TransformPosition(FVector(FVector3f(K.B))), Origin), K.B.W);
+		}
+
 		Frame.Material = A.Material;
 		Frame.Material.Gravity = float(C->WorldGravity.Size()) * .01f * A.GravityScale;
 		Frame.Wind = NeDOSpace::ToSimVector(C->WindVelocity);
 		Frame.Reference = Reference;
 		Frame.DeltaSeconds = C->DeltaSeconds;
 		Frame.bReset = A.bReset || bTeleport;
-		Frame.bActive = A.SleepDistance <= 0 || C->ViewDistance <= A.SleepDistance;
+		Frame.bActive = C->bSeen && (A.SleepDistance <= 0 || C->ViewDistance <= A.SleepDistance);
 		A.bReset = false;
 		A.Cloth->Submit(MoveTemp(Frame));
 	}

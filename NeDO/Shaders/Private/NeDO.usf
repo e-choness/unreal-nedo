@@ -349,8 +349,10 @@ void StatsCS(uint T : SV_GroupThreadID, uint Cloth : SV_GroupID)
 // ---------------------------------------------------------------------------------------------------------------
 // The network, one group of 96 threads for 32 vertices: thread T owns channel T of every vertex in the block.
 
-groupshared float Act[BLOCK][WIDTH];
-groupshared float Mid[BLOCK][WIDTH];
+// Channels four to a float4: one read of shared memory feeds four multiply-adds.
+groupshared float4 Act[BLOCK][WIDTH / 4];
+groupshared float4 Mid[BLOCK][WIDTH / 4];
+#define CH(A, V, C) A[V][(C) >> 2][(C) & 3]
 groupshared float2 Moments[BLOCK];
 
 float Silu(float X) { return X / (1. + exp(-X)); }
@@ -364,29 +366,31 @@ float Gelu(float X)
 }
 float SoftClip(float X) { return 10. * tanh(X * .1); }
 
-// Out[v] = B[N] + sum over k of W[k][N] * Act[v][k], W stored [in][out] with Outputs columns.
+// Out[v] = B[N] + sum over k of W[k][N] * Source[v][k], W stored [in][out] with Outputs columns. Four inputs at a time:
+// Inputs that are not a multiple of four must have zeros in the source past them (the weights there are another layer's).
 #define DENSE(Source, Out, WOffset, BOffset, Inputs, Outputs, Channel) \
 	{ \
 		const float Bias_ = Weights[(BOffset) + (Channel)]; \
 		[unroll] for (uint v_ = 0; v_ < BLOCK; ++v_) Out[v_] = Bias_; \
-		for (uint k_ = 0; k_ < (Inputs); ++k_) \
+		for (uint k_ = 0; k_ < (Inputs); k_ += 4) \
 		{ \
-			const float W_ = Weights[(WOffset) + k_ * (Outputs) + (Channel)]; \
-			[unroll] for (uint v_ = 0; v_ < BLOCK; ++v_) Out[v_] += W_ * Source[v_][k_]; \
+			const uint Row_ = (WOffset) + k_ * (Outputs) + (Channel); \
+			const float4 W_ = float4(Weights[Row_], Weights[Row_ + (Outputs)], Weights[Row_ + 2 * (Outputs)], Weights[Row_ + 3 * (Outputs)]); \
+			[unroll] for (uint v_ = 0; v_ < BLOCK; ++v_) Out[v_] += dot(W_, Source[v_][k_ >> 2]); \
 		} \
 	}
 
 // LayerNorm over the 96 channels of each vertex, with the norm's weight and bias (eps 1e-5 as torch's default).
 #define LAYER_NORM(X, WOffset, BOffset, T) \
 	{ \
-		[unroll] for (uint v_ = 0; v_ < BLOCK; ++v_) Mid[v_][T] = X[v_]; \
+		[unroll] for (uint v_ = 0; v_ < BLOCK; ++v_) CH(Mid, v_, T) = X[v_]; \
 		GroupMemoryBarrierWithGroupSync(); \
 		if (T < BLOCK) \
 		{ \
 			float Sum_ = 0, Square_ = 0; \
-			for (uint c_ = 0; c_ < WIDTH; ++c_) Sum_ += Mid[T][c_]; \
+			for (uint c_ = 0; c_ < WIDTH / 4; ++c_) Sum_ += dot(Mid[T][c_], 1); \
 			const float Mean_ = Sum_ / WIDTH; \
-			for (uint c_ = 0; c_ < WIDTH; ++c_) { const float D_ = Mid[T][c_] - Mean_; Square_ += D_ * D_; } \
+			for (uint c_ = 0; c_ < WIDTH / 4; ++c_) { const float4 D_ = Mid[T][c_] - Mean_; Square_ += dot(D_, D_); } \
 			Moments[T] = float2(Mean_, rsqrt(Square_ / WIDTH + 1e-5)); \
 		} \
 		GroupMemoryBarrierWithGroupSync(); \
@@ -414,16 +418,17 @@ void EncodeCS(uint T : SV_GroupThreadID, uint Block : SV_GroupID)
 		const float3 Update = Pinned ? 0 : Get(V, S_LASTU) / Step;
 		[unroll] for (uint I = 0; I < 3; ++I)
 		{
-			Act[T][I] = SoftClip(Raw[I]);
-			Act[T][3 + I] = SoftClip(Last[I]);
-			Act[T][6 + I] = SoftClip(Update[I]);
+			CH(Act, T, I) = SoftClip(Raw[I]);
+			CH(Act, T, 3 + I) = SoftClip(Last[I]);
+			CH(Act, T, 6 + I) = SoftClip(Update[I]);
 		}
+		Act[T][2].yzw = 0; // channels 9 to 11: DENSE reads four at a time
 	}
 	GroupMemoryBarrierWithGroupSync();
 	float X[BLOCK];
 	DENSE(Act, X, ENC0_W, ENC0_B, 9, WIDTH, T);
 	GroupMemoryBarrierWithGroupSync();
-	[unroll] for (uint v = 0; v < BLOCK; ++v) Act[v][T] = Silu(X[v]);
+	[unroll] for (uint v = 0; v < BLOCK; ++v) CH(Act, v, T) = Silu(X[v]);
 	GroupMemoryBarrierWithGroupSync();
 	DENSE(Act, X, ENC1_W, ENC1_B, WIDTH, WIDTH, T);
 	[unroll] for (uint v = 0; v < BLOCK; ++v) Hidden[(Base + v) * 2 * WIDTH + T] = X[v];
@@ -445,7 +450,7 @@ void UpdateCS(uint T : SV_GroupThreadID, uint Block : SV_GroupID)
 		const uint First = VertexInfo[Base + v].w, Last = VertexInfo[Base + v + 1].w;
 		float Sum = 0;
 		for (uint I = First; I < Last; ++I) Sum += Hidden[Items[I] * 2 * WIDTH + WIDTH + T];
-		Act[v][T] = Last > First ? Sum / float(Last - First) : 0;
+		CH(Act, v, T) = Last > First ? Sum / float(Last - First) : 0;
 	}
 	GroupMemoryBarrierWithGroupSync();
 	float X[BLOCK], Y[BLOCK];
@@ -456,7 +461,7 @@ void UpdateCS(uint T : SV_GroupThreadID, uint Block : SV_GroupID)
 	// x + mlp(norm2(x)): 96 -> 384 (GELU) -> 96, a quarter of the hidden layer at a time
 	[unroll] for (uint v = 0; v < BLOCK; ++v) Y[v] = X[v];
 	LAYER_NORM(Y, NORM2_W, NORM2_B, T);
-	[unroll] for (uint v = 0; v < BLOCK; ++v) Act[v][T] = Y[v];
+	[unroll] for (uint v = 0; v < BLOCK; ++v) CH(Act, v, T) = Y[v];
 	float Out[BLOCK];
 	{
 		const float Bias = Weights[MLP1_B + T];
@@ -466,12 +471,13 @@ void UpdateCS(uint T : SV_GroupThreadID, uint Block : SV_GroupID)
 	for (uint Quarter = 0; Quarter < 4; ++Quarter)
 	{
 		DENSE(Act, Y, MLP0_W + Quarter * WIDTH, MLP0_B + Quarter * WIDTH, WIDTH, 4 * WIDTH, T);
-		[unroll] for (uint v = 0; v < BLOCK; ++v) Mid[v][T] = Gelu(Y[v]);
+		[unroll] for (uint v = 0; v < BLOCK; ++v) CH(Mid, v, T) = Gelu(Y[v]);
 		GroupMemoryBarrierWithGroupSync();
-		for (uint J = 0; J < WIDTH; ++J)
+		for (uint J = 0; J < WIDTH; J += 4)
 		{
-			const float W = Weights[MLP1_W + (Quarter * WIDTH + J) * WIDTH + T];
-			[unroll] for (uint v = 0; v < BLOCK; ++v) Out[v] += W * Mid[v][J];
+			const uint Row = MLP1_W + (Quarter * WIDTH + J) * WIDTH + T;
+			const float4 W = float4(Weights[Row], Weights[Row + WIDTH], Weights[Row + 2 * WIDTH], Weights[Row + 3 * WIDTH]);
+			[unroll] for (uint v = 0; v < BLOCK; ++v) Out[v] += dot(W, Mid[v][J >> 2]);
 		}
 		GroupMemoryBarrierWithGroupSync();
 	}
@@ -482,15 +488,15 @@ void UpdateCS(uint T : SV_GroupThreadID, uint Block : SV_GroupID)
 	float Sum = 0;
 	[unroll] for (uint v = 0; v < BLOCK; ++v) if (VertexInfo[Base + v].x & F_VALID) Sum += X[v];
 	Pool[Block * WIDTH + T] = Sum;
-	[unroll] for (uint v = 0; v < BLOCK; ++v) Act[v][T] = X[v];
+	[unroll] for (uint v = 0; v < BLOCK; ++v) CH(Act, v, T) = X[v];
 	GroupMemoryBarrierWithGroupSync();
 	DENSE(Act, Y, DIR0_W, DIR0_B, WIDTH, WIDTH, T);
-	[unroll] for (uint v = 0; v < BLOCK; ++v) Mid[v][T] = Silu(Y[v]);
+	[unroll] for (uint v = 0; v < BLOCK; ++v) CH(Mid, v, T) = Silu(Y[v]);
 	GroupMemoryBarrierWithGroupSync();
 	{
 		const uint v = T / 3, Axis = T % 3;
 		float D = Weights[DIR1_B + Axis];
-		for (uint K = 0; K < WIDTH; ++K) D += Weights[DIR1_W + K * 3 + Axis] * Mid[v][K];
+		for (uint K = 0; K < WIDTH; ++K) D += Weights[DIR1_W + K * 3 + Axis] * CH(Mid, v, K);
 		State[(Base + v) * STATE_STRIDE + S_DIR][Axis] = tanh(D);
 	}
 }
@@ -503,16 +509,16 @@ void FinishCS(uint T : SV_GroupThreadID, uint Cloth : SV_GroupID)
 	if (Skip(C)) return;
 	float Sum = 0;
 	for (uint B = 0; B < C.Blocks; ++B) Sum += Pool[(C.FirstBlock + B) * WIDTH + T];
-	Act[0][T] = Sum / float(C.Valid);
+	CH(Act, 0, T) = Sum / float(C.Valid);
 	GroupMemoryBarrierWithGroupSync();
 	float H = Weights[SCALE0_B + T];
-	for (uint K = 0; K < WIDTH; ++K) H += Weights[SCALE0_W + K * WIDTH + T] * Act[0][K];
-	Mid[0][T] = Silu(H);
+	for (uint K = 0; K < WIDTH; ++K) H += Weights[SCALE0_W + K * WIDTH + T] * CH(Act, 0, K);
+	CH(Mid, 0, T) = Silu(H);
 	GroupMemoryBarrierWithGroupSync();
 	if (T < 3)
 	{
 		float S = Weights[SCALE1_B + T];
-		for (uint K = 0; K < WIDTH; ++K) S += Weights[SCALE1_W + K * 3 + T] * Mid[0][K];
+		for (uint K = 0; K < WIDTH; ++K) S += Weights[SCALE1_W + K * 3 + T] * CH(Mid, 0, K);
 		const float Controller = 2. * tanh(S * .5) - 1.;
 		const float Log = max(ClothState[Cloth * 2][T] + Controller, MIN_LOG_SCALE);
 		// The update takes this scale; the history keeps it no larger than DAT's step (solver.clamp_log_scale).

@@ -3,6 +3,8 @@
 #include "ClothPhysicalMeshData.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "GlobalShader.h"
+#include "GPUProfiler.h"
+#include "ProfilingDebugging/RealtimeGPUProfiler.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/CoreDelegates.h"
 #include "NeDOClothConfig.h"
@@ -25,6 +27,7 @@ constexpr uint32 StateStride = 13;       // float4s of state a vertex (STATE_STR
 const float MaxLog = FMath::Loge(.5f * .85f * .02f); // DAT's single-step radius for its default query radius and gamma
 
 TAutoConsoleVariable<int32> CVarIterations(TEXT("nedo.Iterations"), 0, TEXT("NeDO: iterations a substep for every cloth; 0 keeps each cloth's own."));
+DECLARE_GPU_STAT_NAMED(NeDOCloth, TEXT("NeDO cloth"));
 TAutoConsoleVariable<int32> CVarLog(TEXT("nedo.Log"), 0, TEXT("NeDO: 1 logs each frame's batch."));
 
 /** NeDO.usf's FCloth. */
@@ -369,6 +372,8 @@ void FNeDOGPU::Run(FRHICommandListImmediate& RHICmdList, TArray<FEntry>&& Entrie
 	}
 
 	FRDGBuilder Graph(RHICmdList);
+	{
+	RDG_EVENT_SCOPE_STAT(Graph, NeDOCloth, "NeDO cloth");
 	if (!Weights) Weights = Graph.ConvertToExternalBuffer(CreateStructuredBuffer(Graph, TEXT("NeDO.Weights"), 4, UE_ARRAY_COUNT(NeDOWeights), NeDOWeights, sizeof(NeDOWeights)));
 	if (bLayout || !State) Layout(Graph, Entries);
 
@@ -491,6 +496,7 @@ void FNeDOGPU::Run(FRHICommandListImmediate& RHICmdList, TArray<FEntry>&& Entrie
 	}
 	if (CVarLog.GetValueOnRenderThread())
 		UE_LOG(LogNeDO, Log, TEXT("NeDO: %d cloths, %u vertices, %d substeps of %.2f ms, %u iterations"), Slots.Num(), NumVertices, Substeps, Dt * 1000, Iterations);
+	} // the scope ends before the graph runs
 	Graph.Execute();
 }
 

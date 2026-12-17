@@ -6,6 +6,6 @@ public class NeDOEditor : ModuleRules
 	{
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 		PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine", "ClothingSystemRuntimeCommon", "ClothingSystemRuntimeInterface", "NeDO" });
-		PrivateDependencyModuleNames.AddRange(new[] { "ChaosCloth", "ClothingSystemEditor", "UnrealEd" });
+		PrivateDependencyModuleNames.AddRange(new[] { "ChaosCloth", "DynamicMesh", "GeometryCore", "UnrealEd" });
 	}
 }

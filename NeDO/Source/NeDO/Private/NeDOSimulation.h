@@ -11,6 +11,10 @@ class FNeDOContext final : public FClothingSimulationContextCommon
 {
 public:
 	float ViewDistance = 0;
+	/** Drawn in the last moments: cloth nobody sees rests. */
+	bool bSeen = true;
+	/** Bodies lent by other components (AddClothCollisionSource) or found around it, in component space. */
+	TArray<FNeDOShape> External;
 };
 
 /**
@@ -41,8 +45,8 @@ protected:
 	virtual void DestroyContext(IClothingSimulationContext* InContext) override { delete static_cast<FNeDOContext*>(InContext); }
 	virtual void AppendSimulationData(TMap<int32, FClothSimulData>& InOutData, const USkeletalMeshComponent* OwnerComponent, const USkinnedMeshComponent* OverrideComponent) const override;
 	virtual FBoxSphereBounds GetBounds(const USkeletalMeshComponent* InOwnerComponent) const override;
-	virtual void AddExternalCollisions(const FClothCollisionData& InData) override {}
-	virtual void ClearExternalCollisions() override {}
+	virtual void AddExternalCollisions(const FClothCollisionData& InData) override;
+	virtual void ClearExternalCollisions() override { External.Reset(); }
 
 private:
 	/** A body of the physics asset the cloth collides with, on its bone. */
@@ -75,4 +79,6 @@ private:
 	};
 
 	TArray<FActor> Actors;
+	/** External bodies in component space, as spheres and capsules (A, B, radius) with the kind in B.w. */
+	TArray<FNeDOShape> External;
 };
