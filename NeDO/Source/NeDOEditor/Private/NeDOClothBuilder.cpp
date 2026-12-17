@@ -54,24 +54,167 @@ bool Weld(const FSkelMeshSection& Section, const FSkeletalMeshLODModel& Lod, TAr
 	return !OutIndices.IsEmpty();
 }
 
-/** At most MaxVertices points, the panel's outline kept: fewer points for the solver where the drawn mesh has more than it needs. */
-void Simplify(TArray<FVector3f>& Positions, TArray<uint32>& Indices, int32 MaxVertices)
+/** The two faces of a thick panel welded into one sheet (see FSource::Thickness). */
+bool Flatten(TArray<FVector3f>& Positions, TArray<uint32>& Indices, float Thickness)
 {
-	if (MaxVertices <= 0 || Positions.Num() <= MaxVertices) return;
+	const int32 N = Positions.Num();
+	TArray<FVector3f> Normals;
+	Normals.SetNumZeroed(N);
+	for (int32 T = 0; T < Indices.Num(); T += 3)
+	{
+		const FVector3f Face = FVector3f::CrossProduct(Positions[Indices[T + 1]] - Positions[Indices[T]], Positions[Indices[T + 2]] - Positions[Indices[T]]);
+		for (int32 K = 0; K < 3; ++K) Normals[Indices[T + K]] += Face;
+	}
+	for (FVector3f& Normal : Normals) Normal = Normal.GetSafeNormal();
+
+	// The facing point: the nearest one within Thickness whose side faces the other way.
+	TMultiMap<FIntVector, int32> Cells;
+	const auto Cell = [Thickness](const FVector3f& P) { return FIntVector(FMath::FloorToInt(P.X / Thickness), FMath::FloorToInt(P.Y / Thickness), FMath::FloorToInt(P.Z / Thickness)); };
+	for (int32 V = 0; V < N; ++V) Cells.Add(Cell(Positions[V]), V);
+	TArray<int32> Facing;
+	Facing.Init(INDEX_NONE, N);
+	for (int32 V = 0; V < N; ++V)
+	{
+		const FIntVector Home = Cell(Positions[V]);
+		float Best = Thickness * Thickness;
+		for (int32 X = -1; X <= 1; ++X) for (int32 Y = -1; Y <= 1; ++Y) for (int32 Z = -1; Z <= 1; ++Z)
+		{
+			const FIntVector Key = Home + FIntVector(X, Y, Z);
+			for (auto It = Cells.CreateConstKeyIterator(Key); It; ++It)
+			{
+				const int32 W = It.Value();
+				const float D = FVector3f::DistSquared(Positions[V], Positions[W]);
+				if (W != V && D < Best && (Normals[V] | Normals[W]) < -.5f) { Best = D; Facing[V] = W; }
+			}
+		}
+	}
+	// Mutual pairs become one point, halfway; a point on the rim, facing nothing, stays.
+	TArray<uint32> Remap;
+	Remap.SetNumUninitialized(N);
+	TArray<FVector3f> Sheet;
+	for (int32 V = 0; V < N; ++V)
+	{
+		const int32 W = Facing[V];
+		if (W != INDEX_NONE && W < V && Facing[W] == V) { Remap[V] = Remap[W]; continue; }
+		Remap[V] = Sheet.Add(W != INDEX_NONE && Facing[W] == V ? (Positions[V] + Positions[W]) * .5f : Positions[V]);
+	}
+	// One face of each pair is kept. The triangles whose corners all have a facing point make up the faces, in
+	// regions joined by their edges where they turn less than 60° (a rim or a tight fold parts them); the largest
+	// regions are kept until each point of the sheet is covered, so that where two faces are triangulated differently
+	// the sheet does not get both.
+	const auto Paired = [&](int32 V) { const int32 W = Facing[V]; return W != INDEX_NONE && Facing[W] == V; };
+	const int32 Triangles = Indices.Num() / 3;
+	TArray<int32> Region;
+	Region.Init(INDEX_NONE, Triangles);
+	for (int32 T = 0; T < Triangles; ++T)
+	{
+		const uint32 A = Remap[Indices[T * 3]], B = Remap[Indices[T * 3 + 1]], C = Remap[Indices[T * 3 + 2]];
+		if (A != B && B != C && A != C && Paired(Indices[T * 3]) && Paired(Indices[T * 3 + 1]) && Paired(Indices[T * 3 + 2])) Region[T] = T;
+	}
+	const auto Root = [&Region](int32 T) { while (Region[T] != T) T = Region[T] = Region[Region[T]]; return T; };
+	TArray<FVector3f> FaceNormals;
+	FaceNormals.SetNumUninitialized(Triangles);
+	for (int32 T = 0; T < Triangles; ++T)
+		FaceNormals[T] = FVector3f::CrossProduct(Positions[Indices[T * 3 + 1]] - Positions[Indices[T * 3]], Positions[Indices[T * 3 + 2]] - Positions[Indices[T * 3]]).GetSafeNormal();
+	TMap<uint64, int32> EdgeOwner;
+	for (int32 T = 0; T < Triangles; ++T) if (Region[T] != INDEX_NONE)
+		for (int32 K = 0; K < 3; ++K)
+		{
+			const uint32 P = Indices[T * 3 + K], Q = Indices[T * 3 + (K + 1) % 3];
+			const uint64 Edge = uint64(FMath::Min(P, Q)) << 32 | FMath::Max(P, Q);
+			if (const int32* Other = EdgeOwner.Find(Edge))
+			{
+				const int32 A = Root(T), B = Root(*Other);
+				if (A != B && (FaceNormals[T] | FaceNormals[*Other]) > .5f) Region[FMath::Max(A, B)] = FMath::Min(A, B);
+			}
+			else EdgeOwner.Add(Edge, T);
+		}
+	TMap<int32, TArray<int32>> Regions;
+	for (int32 T = 0; T < Triangles; ++T) if (Region[T] != INDEX_NONE) Regions.FindOrAdd(Root(T)).Add(T);
+	TArray<TArray<int32>*> BySize;
+	for (auto& R : Regions) BySize.Add(&R.Value);
+	BySize.Sort([](const TArray<int32>& A, const TArray<int32>& B) { return A.Num() > B.Num(); });
+	TBitArray<> Covered(false, Sheet.Num()), Dropped(false, N), Drop(false, Triangles);
+	for (TArray<int32>* R : BySize)
+	{
+		int32 Points = 0, New = 0;
+		TSet<uint32> Seen;
+		for (int32 T : *R) for (int32 K = 0; K < 3; ++K) { const uint32 P = Remap[Indices[T * 3 + K]]; bool bAgain; Seen.Add(P, &bAgain); if (!bAgain) { ++Points; New += !Covered[P]; } }
+		const bool bKeep = New * 2 > Points;
+		for (int32 T : *R)
+		{
+			Drop[T] = !bKeep;
+			for (int32 K = 0; K < 3; ++K) { if (bKeep) Covered[Remap[Indices[T * 3 + K]]] = true; else Dropped[Indices[T * 3 + K]] = true; }
+		}
+	}
+	// A rim triangle (one that does not collapse) goes with the face it starts from.
+	for (int32 T = 0; T < Triangles; ++T) if (Region[T] == INDEX_NONE)
+		for (int32 K = 0; K < 3; ++K) if (Dropped[Indices[T * 3 + K]]) Drop[T] = true;
+
+	TSet<FIntVector> Faces;
+	TArray<uint32> Kept;
+	for (int32 T = 0; T < Indices.Num(); T += 3)
+	{
+		if (Drop[T / 3]) continue;
+		uint32 C[3] = { Remap[Indices[T]], Remap[Indices[T + 1]], Remap[Indices[T + 2]] };
+		if (C[0] == C[1] || C[1] == C[2] || C[0] == C[2]) continue; // across the rim
+		uint32 S[3] = { C[0], C[1], C[2] };
+		Algo::Sort(S);
+		bool bAgain = false;
+		Faces.Add(FIntVector(S[0], S[1], S[2]), &bAgain);
+		if (!bAgain) Kept.Append(C, 3);
+	}
+	// A cord or a strap, modelled as a thin tube, has faces facing across it on every side: welded, it would be crushed
+	// to a line. Such a panel keeps its faces; a few slivers where a sheet's rim was pinched are left out.
+	int32 Crushed = 0;
+	for (int32 T = 0; T < Kept.Num(); )
+	{
+		const FVector3f A = Sheet[Kept[T]], B = Sheet[Kept[T + 1]], C = Sheet[Kept[T + 2]];
+		const float Longest = FMath::Max3((B - A).SizeSquared(), (C - A).SizeSquared(), (C - B).SizeSquared());
+		if (FVector3f::CrossProduct(B - A, C - A).Size() * .5f < .02f * Longest) { Kept.RemoveAt(T, 3, EAllowShrinking::No); ++Crushed; }
+		else T += 3;
+	}
+	if (Kept.IsEmpty() || Crushed * 10 > Kept.Num() / 3 + Crushed) return false;
+	// Points left in no triangle are dropped.
+	TArray<int32> Used;
+	Used.Init(INDEX_NONE, Sheet.Num());
+	Positions.Reset();
+	for (uint32& I : Kept) { if (Used[I] == INDEX_NONE) Used[I] = Positions.Add(Sheet[I]); I = Used[I]; }
+	Indices = MoveTemp(Kept);
+	return true;
+}
+
+/** The simulation mesh NeDO is given: at most MaxVertices points, and no edge under MinEdgeLength. */
+void Simplify(TArray<FVector3f>& Positions, TArray<uint32>& Indices, int32 MaxVertices, float MinEdgeLength)
+{
 	FDynamicMesh3 Mesh;
 	for (const FVector3f& P : Positions) Mesh.AppendVertex(FVector3d(P));
 	for (int32 T = 0; T < Indices.Num(); T += 3)
 		Mesh.AppendTriangle(Indices[T], Indices[T + 1], Indices[T + 2]); // a non-manifold fold is left out
+	const bool bBudget = MaxVertices > 0 && Positions.Num() > MaxVertices;
+	bool bShort = false;
+	for (int32 E : Mesh.EdgeIndicesItr())
+	{
+		const FIndex2i V = Mesh.GetEdgeV(E);
+		bShort |= FVector3d::Dist(Mesh.GetVertex(V.A), Mesh.GetVertex(V.B)) < MinEdgeLength;
+	}
+	if (!bBudget && !bShort) return;
 
 	// Edges collapsed where they change the shape least (quadric error), down to the budget. Open edges stay open
-	// edges and keep their corners, so a pennant stays a pennant and a tie a strip; a remesher, which aims for even
-	// triangles, folds such narrow panels away.
+	// edges and keep their corners, so a pennant stays a pennant and a tie a strip.
 	FQEMSimplification Simplifier(&Mesh);
 	FMeshConstraints Constraints;
 	FMeshConstraintsUtil::ConstrainAllBoundariesAndSeams(Constraints, Mesh, EEdgeRefineFlags::NoFlip, EEdgeRefineFlags::NoConstraint, EEdgeRefineFlags::NoConstraint, true, false, true);
 	Simplifier.SetExternalConstraints(MoveTemp(Constraints));
 	Simplifier.bPreventTinyTriangles = true;
-	Simplifier.SimplifyToVertexCount(MaxVertices);
+	if (bBudget) Simplifier.SimplifyToVertexCount(MaxVertices);
+	if (MinEdgeLength > 0)
+	{
+		// A hem's millimetre zigzag (a fringe, a rolled edge) is straightened: its outline may change by an edge.
+		Simplifier.bPreserveBoundaryShape = false;
+		Simplifier.SimplifyToEdgeLength(MinEdgeLength);
+	}
+
 	Mesh.CompactInPlace();
 
 	Positions.Reset(Mesh.VertexCount());
@@ -97,7 +240,10 @@ UClothingAssetCommon* NeDOCloth::Make(USkeletalMesh* Mesh, const FSource& Source
 	TArray<uint32> Indices;
 	if (!Weld(Section, Lod, Positions, Indices)) return nullptr;
 	const int32 Drawn = Section.SoftVertices.Num(), Welded = Positions.Num();
-	Simplify(Positions, Indices, Source.MaxVertices);
+	if (Source.Thickness > 0 && !Flatten(Positions, Indices, Source.Thickness))
+		UE_LOG(LogNeDOEditor, Log, TEXT("%s: %s is no sheet with two faces (a cord or a strap?): its faces are kept"), *Mesh->GetName(), *Name);
+	const int32 Sheet = Positions.Num();
+	Simplify(Positions, Indices, Source.MaxVertices, Source.MinEdgeLength);
 	if (Indices.IsEmpty()) return nullptr;
 
 	// The cloth asset, as the editor's "Create Clothing Data from Section" makes it, from this simulation mesh.
@@ -112,7 +258,9 @@ UClothingAssetCommon* NeDOCloth::Make(USkeletalMesh* Mesh, const FSource& Source
 	Normals.SetNumZeroed(Positions.Num());
 	for (int32 T = 0; T < Indices.Num(); T += 3)
 	{
-		const FVector3f N = FVector3f::CrossProduct(Positions[Indices[T + 1]] - Positions[Indices[T]], Positions[Indices[T + 2]] - Positions[Indices[T]]);
+		// Unreal's winding (as ClothingMeshUtils averages them for the render mapping): a drawn point off the sheet is
+		// placed along these, and the other way round it would land on the far side.
+		const FVector3f N = FVector3f::CrossProduct(Positions[Indices[T + 2]] - Positions[Indices[T]], Positions[Indices[T + 1]] - Positions[Indices[T]]);
 		for (int32 K = 0; K < 3; ++K) Normals[Indices[T + K]] += N;
 	}
 	Asset->UsedBoneNames.AddUnique(Mesh->GetRefSkeleton().GetBoneName(0));
@@ -153,7 +301,7 @@ UClothingAssetCommon* NeDOCloth::Make(USkeletalMesh* Mesh, const FSource& Source
 		UE_LOG(LogNeDOEditor, Warning, TEXT("%s: the cloth %s did not bind to section %d: %s"), *Mesh->GetName(), *Name, Source.SectionIndex, *Error);
 		return nullptr;
 	}
-	UE_LOG(LogNeDOEditor, Display, TEXT("%s: cloth %s, %d vertices simulated (%d drawn, %d welded), %d triangles"), *Mesh->GetName(), *Name, Positions.Num(), Drawn, Welded, Indices.Num() / 3);
+	UE_LOG(LogNeDOEditor, Display, TEXT("%s: cloth %s, %d vertices simulated (%d drawn, %d welded, %d in one sheet), %d triangles"), *Mesh->GetName(), *Name, Positions.Num(), Drawn, Welded, Sheet, Indices.Num() / 3);
 	return Asset;
 }
 

@@ -52,7 +52,10 @@ Macklin, Chen, 2026) inside Unreal's clothing system, next to Chaos Cloth.
 2. Make clothing data on a skeletal mesh as usual and paint its Max Distance, then add a `NeDO Cloth Config` to the
    clothing asset's configs. In C++, `NeDOCloth::Make` (module NeDOEditor) does all of this for a section, binding
    it as the Skeletal Mesh Editor does; with `MaxVertices` it first simplifies the section (GeometryProcessing's
-   quadric edge collapse, open edges kept), as the solver's cost follows the vertices, as the solver's cost follows the vertices. `NeDOCloth::MakeBodies` makes
+   quadric edge collapse, open edges kept), as the solver's cost follows the vertices; `MinEdgeLength` then collapses
+   the millimetre edges a model's hems leave, which make a cloth too stiff for few iterations. `Thickness` welds a
+   panel modelled with two faces (a towel's terry, a drape) into the one sheet a cloth solver needs; a crushed tube (a
+   cord, a strap) is recognised and kept as it is. `NeDOCloth::MakeBodies` makes
    the physics asset of boxes, spheres and capsules a cloth rests on.
 3. Console: `nedo.Enable 0|1` (taken as cloth is recreated), `nedo.Iterations N` (overrides every cloth), `nedo.Log 1`
    (cloths, awake vertices, substeps), `nedo.Stats 1` (how far each cloth hangs from its rest pose).

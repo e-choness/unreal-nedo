@@ -24,6 +24,18 @@ struct FSource
 	 * number of vertices. The render mesh follows the simulation mesh through Unreal's render-to-simulation mapping.
 	 */
 	int32 MaxVertices = 0;
+	/**
+	 * Edges shorter than this (cm) are collapsed the same way. NeDO's learned iterations settle a sheet of even
+	 * triangles; a millimetre edge beside centimetre ones (a hem, a fringe) makes the cloth too stiff for them to settle
+	 * in a step, and it shakes. 0 keeps every edge.
+	 */
+	float MinEdgeLength = 1.f;
+	/**
+	 * A panel modelled with thickness (a towel's two faces, a few mm apart) is simulated as one sheet: each point is
+	 * welded to its nearest point on the facing side within Thickness (cm), and the two faces' triangles become one.
+	 * Both drawn faces then follow that sheet at their small offset. 0 keeps every face.
+	 */
+	float Thickness = 0;
 	/** Bodies the cloth collides with (see MakeBodies), or none. */
 	UPhysicsAsset* Bodies = nullptr;
 };
