@@ -58,7 +58,11 @@ Macklin, Chen, 2026) inside Unreal's clothing system, next to Chaos Cloth.
    cord, a strap) is recognised and kept as it is. `NeDOCloth::MakeBodies` makes
    the physics asset of boxes, spheres and capsules a cloth rests on.
 3. Console: `nedo.Enable 0|1` (taken as cloth is recreated), `nedo.Iterations N` (overrides every cloth), `nedo.Log 1`
-   (cloths, awake vertices, substeps), `nedo.Stats 1` (how far each cloth hangs from its rest pose).
+   (cloths, awake vertices, substeps), `nedo.Stats 1` (how far each cloth hangs from its rest pose, and how far its
+   normals turn), `nedo.WindScale X` (all wind, on top of each asset's), `nedo.Awake 1` (every cloth simulates,
+   seen or not: for measuring).
+4. A clothing asset NeDO should leave to Chaos keeps its NeDO config with `bEnabled` off: a towel folded over a rail,
+   two layers of one sheet a hand apart, is such a case, as the network was trained on single layers that hang free.
 
 ## Verification
 

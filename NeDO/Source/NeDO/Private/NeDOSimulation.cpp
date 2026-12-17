@@ -16,6 +16,8 @@
 namespace
 {
 constexpr float MaxPhysicsDelta = 1.f / 20.f;
+TAutoConsoleVariable<float> CVarWindScale(TEXT("nedo.WindScale"), 1.f, TEXT("NeDO: scales the wind on every cloth, on top of each cloth's WindScale."));
+TAutoConsoleVariable<int32> CVarAwake(TEXT("nedo.Awake"), 0, TEXT("NeDO: 1 simulates every cloth, seen or not and however far (for measuring)."));
 }
 
 int32 FNeDOSimulation::GetNumIterations() const
@@ -267,11 +269,11 @@ void FNeDOSimulation::Simulate_AnyThread(const IClothingSimulationContext* InCon
 		Frame.Material = A.Material;
 		if (A.DetailDistance > 0 && C->ViewDistance > A.DetailDistance) Frame.Material.Iterations = FMath::Max(3, A.Material.Iterations / 2);
 		Frame.Material.Gravity = float(C->WorldGravity.Size()) * .01f * A.GravityScale;
-		Frame.Wind = NeDOSpace::ToSimVector(C->WindVelocity) * (100.f * A.WindScale); // m/s, as Chaos reads a wind source's speed
+		Frame.Wind = NeDOSpace::ToSimVector(C->WindVelocity) * (100.f * A.WindScale * CVarWindScale.GetValueOnAnyThread()); // m/s, as Chaos reads a wind source's speed
 		Frame.Reference = Reference;
 		Frame.DeltaSeconds = C->DeltaSeconds;
 		Frame.bReset = A.bReset || bTeleport;
-		Frame.bActive = C->bSeen && (A.SleepDistance <= 0 || C->ViewDistance <= A.SleepDistance);
+		Frame.bActive = CVarAwake.GetValueOnAnyThread() || (C->bSeen && (A.SleepDistance <= 0 || C->ViewDistance <= A.SleepDistance));
 		A.bReset = false;
 		A.Cloth->Submit(MoveTemp(Frame));
 	}
