@@ -1,0 +1,6 @@
+Binaries/
+Intermediate/
+.src/
+*.pyc
+__pycache__/
+Resources/*.nedo
