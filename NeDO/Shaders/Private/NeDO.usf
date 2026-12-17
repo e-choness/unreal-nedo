@@ -1,0 +1,570 @@
+// NeDO's solver on the GPU: one implicit Euler step per substep, its incremental potential minimised by the learned
+// optimizer of nedo/nn/network.py, all cloths of a frame packed into the same buffers.
+// Follows nedo/solver/solver.py (predict, iterate, accept, finish), nedo/energy/kernels.py (gradients) and
+// nedo/nn/fused.py (the network). Metres, kilograms, seconds, y up: NeDO's frame, not Unreal's.
+
+#include "/Engine/Public/Platform.ush"
+#include "NeDOLayout.ush"
+
+#define WIDTH 96
+#define BLOCK 32          // vertices per group in the network passes; every cloth is padded to a whole block
+#define TINY 1.17549435e-38
+#define MIN_LOG_SCALE -20.
+
+// Per-vertex state: one record of float4s a vertex.
+#define S_X 0             // position at the start of the step
+#define S_V 1             // velocity
+#define S_PV 2            // velocity of the step before
+#define S_INERTIAL 3
+#define S_CAND 4          // the candidate being optimised
+#define S_LASTG 5         // the history the network reads: last raw gradient
+#define S_LASTU 6         // and last update
+#define S_RAW 7           // this iteration's gradient, zero where pinned
+#define S_DIR 8           // the network's direction
+#define S_CP 9            // body contact plane for this step: a point on the body,
+#define S_CN 10           // its outward normal (w = 1 when there is one)
+#define S_CM 11           // and how far the body moves there during the step
+#define S_NORMAL 12
+#define STATE_STRIDE 13
+
+#define F_VALID (1u << 30)
+#define F_PINNED (1u << 31)
+#define CLOTH_MASK 0xffffff
+
+#define C_ACTIVE 1
+#define C_RESET 2
+
+struct FCloth
+{
+	uint First, Count, Valid, FirstBlock;
+	uint Blocks, Iterations, Flags, FirstShape;
+	uint Shapes; float Mu, Bulk, Slope;
+	float Gravity, Thickness, ContactK, Friction;
+	float FrictionEps, Drag, MaxDistanceK, MaxLog;
+	float3 Wind; float InitialLog;
+};
+
+uint NumVertices;
+float Dt;
+float Alpha;          // where the end of this substep falls between the frame's two animation poses
+float AlphaBefore;    // and its start
+uint Iteration;
+uint FirstSubstep;
+
+StructuredBuffer<FCloth> Cloths;
+StructuredBuffer<uint4> VertexInfo;     // cloth | flags, first face item, first hinge item, first neighbour; one more at the end
+StructuredBuffer<float4> VertexData;    // mass, max distance, -, -
+StructuredBuffer<uint> Items;           // face << 2 | corner, hinge << 2 | slot, neighbour (itself included)
+StructuredBuffer<uint4> Faces;          // i, j, k, area
+StructuredBuffer<float4> FaceDm;        // the rest shape's inverse: 00, 10, 01, 11
+StructuredBuffer<uint4> Hinges;         // the two opposite corners, then the shared edge
+StructuredBuffer<float> HingeWeight;
+StructuredBuffer<float4> Anim;          // per vertex: the animated position at the frame's start, then at its end
+StructuredBuffer<float4> Shapes;        // per collider: three float4 before the frame, three after (see Shape)
+StructuredBuffer<float> Weights;
+
+RWStructuredBuffer<float4> State;
+RWStructuredBuffer<float> Hidden;       // per vertex: the encoder's output, then its first normalisation
+RWStructuredBuffer<float> Pool;         // per block: the sum of the normalised features
+RWStructuredBuffer<float4> ClothState;  // per cloth: (log scale, rms), (step scale, -)
+RWStructuredBuffer<float4> Output;      // per vertex: position, normal
+
+float3 Get(uint V, uint Field) { return State[V * STATE_STRIDE + Field].xyz; }
+void Set(uint V, uint Field, float3 Value) { State[V * STATE_STRIDE + Field] = float4(Value, 0); }
+uint ClothOf(uint V) { return VertexInfo[V].x & CLOTH_MASK; }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Bodies: spheres, capsules and boxes, posed by the body's bones.
+
+struct FShape { float4 A, B, C; };   // A: centre (or first end), radius; B: second end or half extents, kind; C: rotation
+
+FShape ShapeAt(uint Index, float T)
+{
+	FShape S;
+	const uint At = Index * 6;
+	S.A = lerp(Shapes[At], Shapes[At + 3], T);
+	S.B = lerp(Shapes[At + 1], Shapes[At + 4], T);
+	S.C = normalize(lerp(Shapes[At + 2], Shapes[At + 5], T));
+	S.B.w = Shapes[At + 1].w;
+	return S;
+}
+
+float3 Rotate(float4 Q, float3 V) { const float3 T = 2. * cross(Q.xyz, V); return V + Q.w * T + cross(Q.xyz, T); }
+
+// Signed distance to the surface, the closest point on it and the outward normal.
+float Closest(FShape S, float3 X, out float3 Point, out float3 Normal)
+{
+	const uint Kind = uint(S.B.w + .5);
+	if (Kind == 2)
+	{
+		const float4 Inverse = float4(-S.C.xyz, S.C.w);
+		const float3 L = Rotate(Inverse, X - S.A.xyz), H = S.B.xyz;
+		const float3 Q = clamp(L, -H, H);
+		float3 N, P;
+		float D;
+		if (any(L != Q))
+		{
+			D = length(L - Q); N = (L - Q) / max(D, 1e-9); P = Q;
+		}
+		else
+		{
+			const float3 Room = H - abs(L);
+			const uint Axis = Room.x < Room.y ? (Room.x < Room.z ? 0 : 2) : (Room.y < Room.z ? 1 : 2);
+			N = 0; N[Axis] = L[Axis] < 0 ? -1. : 1.;
+			P = L; P[Axis] = N[Axis] * H[Axis];
+			D = -Room[Axis];
+		}
+		Point = S.A.xyz + Rotate(S.C, P);
+		Normal = Rotate(S.C, N);
+		return D;
+	}
+	float3 Centre = S.A.xyz;
+	if (Kind == 1)
+	{
+		const float3 Axis = S.B.xyz - S.A.xyz;
+		Centre += Axis * saturate(dot(X - S.A.xyz, Axis) / max(dot(Axis, Axis), 1e-12));
+	}
+	const float3 Away = X - Centre;
+	const float Length = length(Away);
+	Normal = Length > 1e-9 ? Away / Length : float3(0, 1, 0);
+	Point = Centre + Normal * S.A.w;
+	return Length - S.A.w;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Predict: the inertial position, the first candidate, and the body plane each vertex keeps for the step.
+
+[numthreads(64, 1, 1)]
+void PredictCS(uint V : SV_DispatchThreadID)
+{
+	if (V >= NumVertices) return;
+	const uint4 Info = VertexInfo[V];
+	const FCloth C = Cloths[Info.x & CLOTH_MASK];
+	if (!(C.Flags & C_ACTIVE) || !(Info.x & F_VALID)) return;
+	const float3 Target = lerp(Anim[V * 2].xyz, Anim[V * 2 + 1].xyz, Alpha);
+	if ((C.Flags & C_RESET) && FirstSubstep)
+	{
+		Set(V, S_X, lerp(Anim[V * 2].xyz, Anim[V * 2 + 1].xyz, AlphaBefore));
+		Set(V, S_V, 0); Set(V, S_PV, 0); Set(V, S_LASTG, 0); Set(V, S_LASTU, 0);
+		if (V == C.First) ClothState[(Info.x & CLOTH_MASK) * 2] = float4(C.InitialLog.xxx, 1);
+	}
+	const float3 X = Get(V, S_X), Velocity = Get(V, S_V), Before = Get(V, S_PV);
+	float3 Inertial = X + Dt * Velocity;
+	// "adaptive" initialisation: fall by as much as gravity has just slowed the vertex, never more than a step of it
+	float3 Candidate = Inertial;
+	Candidate.y -= clamp((Before.y - Velocity.y) * Dt, 0., C.Gravity * Dt * Dt);
+	if (Info.x & F_PINNED) Inertial = Candidate = Target;
+	Set(V, S_INERTIAL, Inertial);
+	Set(V, S_CAND, Candidate);
+
+	// NeDO linearises each body contact at the start of the step; keep the nearest body within reach.
+	float Best = C.Thickness + .05;
+	float4 Plane = 0;
+	float3 Point = 0, Move = 0;
+	for (uint I = 0; I < C.Shapes; ++I)
+	{
+		float3 P, N, P0, N0;
+		const float D = Closest(ShapeAt(C.FirstShape + I, Alpha), Candidate, P, N);
+		if (D < Best)
+		{
+			Best = D;
+			Plane = float4(N, 1);
+			Point = P;
+			Closest(ShapeAt(C.FirstShape + I, AlphaBefore), Candidate, P0, N0);
+			Move = P - P0;
+		}
+	}
+	Set(V, S_CP, Point);
+	State[V * STATE_STRIDE + S_CN] = Plane;
+	Set(V, S_CM, Move);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Gradient of the incremental potential at the candidate, gathered per vertex (no float atomics).
+
+float3 FaceGradient(uint Face, uint Corner, float Mu, float Bulk, float Slope)
+{
+	const uint4 F = Faces[Face];
+	const float4 Dm = FaceDm[Face];
+	const float Area = asfloat(F.w);
+	const float3 Xi = Get(F.x, S_CAND), A = Get(F.y, S_CAND) - Xi, B = Get(F.z, S_CAND) - Xi;
+	const float3 F0 = A * Dm.x + B * Dm.y, F1 = A * Dm.z + B * Dm.w;
+	const float3 Cross = cross(F0, F1);
+	const float Determinant = dot(Cross, Cross);
+	const float Ratio = sqrt(max(Determinant, 1e-20));
+	const float Derivative = Determinant < 1e-20 ? Slope : (Bulk * (Ratio - 1.) - Mu) / (2. * Ratio);
+	const float3 P0 = Area * (Mu * F0 + 2. * Derivative * cross(F1, Cross));
+	const float3 P1 = Area * (Mu * F1 + 2. * Derivative * cross(Cross, F0));
+	const float3 G1 = P0 * Dm.x + P1 * Dm.z, G2 = P0 * Dm.y + P1 * Dm.w;
+	return Corner == 0 ? -G1 - G2 : Corner == 1 ? G1 : G2;
+}
+
+float3 NormalDerivative(float3 Normal, float Length, float3 Gradient) { return (Gradient - Normal * dot(Normal, Gradient)) / Length; }
+
+float3 HingeGradient(uint Hinge, uint Slot)
+{
+	const uint4 H = Hinges[Hinge];
+	const float3 X0 = Get(H.x, S_CAND), X1 = Get(H.y, S_CAND), X2 = Get(H.z, S_CAND), X3 = Get(H.w, S_CAND);
+	const float3 A = X2 - X0, B = X3 - X0, C = X3 - X1, D = X2 - X1;
+	const float3 First = cross(A, B), Second = cross(C, D), Edge = X3 - X2;
+	const float Al = length(First), Bl = length(Second), El = length(Edge);
+	if (Al < 1e-6 || Bl < 1e-6 || El < 1e-6) return 0;
+	const float3 N1 = First / Al, N2 = Second / Bl, Tangent = Edge / El;
+	const float3 Cr = cross(N1, N2);
+	const float Cosine = dot(N1, N2), Sine = dot(Tangent, Cr);
+	const float Angle = atan2(Sine, Cosine);
+	const float Scale = HingeWeight[Hinge] * Angle / (Cosine * Cosine + Sine * Sine);
+	const float Dc = -Sine * Scale, Ds = Cosine * Scale;
+	const float3 G1 = NormalDerivative(N1, Al, Dc * N2 + Ds * cross(N2, Tangent));
+	const float3 G2 = NormalDerivative(N2, Bl, Dc * N1 + Ds * cross(Tangent, N1));
+	const float3 Ge = NormalDerivative(Tangent, El, Ds * Cr);
+	const float3 Ga = cross(B, G1), Gb = cross(G1, A), Gc = cross(D, G2), Gd = cross(G2, C);
+	return Slot == 0 ? -Ga - Gb : Slot == 1 ? -Gc - Gd : Slot == 2 ? Ga + Gd - Ge : Gb + Gc + Ge;
+}
+
+// contact_potential and friction_work of nedo/energy/contact.py
+float ContactLoad(float Gap, float Radius, float Stiffness)
+{
+	const float Penetration = max(Radius - Gap, 0.);
+	return Stiffness * (Penetration / Radius) * Penetration;
+}
+
+float3 FrictionGradient(float3 Relative, float3 Normal, float Load, float Epsilon)
+{
+	const float3 Tangent = Relative - dot(Relative, Normal) * Normal;
+	const float Distance = length(Tangent);
+	if (Distance <= 0.) return 0;
+	const float Ratio = min(Distance / Epsilon, 1.);
+	const float Derivative = Distance < Epsilon ? Load * Ratio * (2. - Ratio) : Load;
+	float3 G = Derivative * (Tangent / Distance);
+	return G - dot(G, Normal) * Normal;
+}
+
+bool Skip(FCloth C) { return !(C.Flags & C_ACTIVE) || Iteration >= C.Iterations; }
+
+[numthreads(64, 1, 1)]
+void GradientCS(uint V : SV_DispatchThreadID)
+{
+	if (V >= NumVertices) return;
+	const uint4 Info = VertexInfo[V], Next = VertexInfo[V + 1];
+	const FCloth C = Cloths[Info.x & CLOTH_MASK];
+	if (Skip(C) || !(Info.x & F_VALID)) return;
+	if (Info.x & F_PINNED) { Set(V, S_RAW, 0); return; }
+	const float4 Data = VertexData[V];
+	const float Mass = Data.x;
+	const float3 X = Get(V, S_CAND), Start = Get(V, S_X);
+	float3 G = Mass * (X - Get(V, S_INERTIAL)) / (Dt * Dt);
+	G.y += C.Gravity * Mass;
+
+	const float4 Plane = State[V * STATE_STRIDE + S_CN];
+	if (Plane.w > 0)
+	{
+		const float Load = ContactLoad(dot(X - Get(V, S_CP), Plane.xyz), C.Thickness, C.ContactK);
+		if (Load > 0)
+		{
+			G -= Load * Plane.xyz;
+			G += FrictionGradient(X - Start - Get(V, S_CM), Plane.xyz, C.Friction * Load, C.FrictionEps * Dt);
+		}
+	}
+
+	float3 Normal = 0;
+	float Area = 0;
+	for (uint I = Info.y; I < Next.y; ++I)
+	{
+		const uint Item = Items[I];
+		G += FaceGradient(Item >> 2, Item & 3, C.Mu, C.Bulk, C.Slope);
+		const uint4 F = Faces[Item >> 2];
+		Normal += cross(Get(F.y, S_CAND) - Get(F.x, S_CAND), Get(F.z, S_CAND) - Get(F.x, S_CAND));
+		Area += asfloat(F.w) / 3.;
+	}
+	for (uint I = Info.z; I < Next.z; ++I)
+	{
+		const uint Item = Items[I];
+		G += HingeGradient(Item >> 2, Item & 3);
+	}
+
+	// Chaos' animation constraint as an energy: a spring that only pulls once the vertex strays past its max distance.
+	const float3 Away = X - lerp(Anim[V * 2].xyz, Anim[V * 2 + 1].xyz, Alpha);
+	const float Distance = length(Away);
+	if (Distance > Data.y && Distance > 0)
+		G += C.MaxDistanceK * Mass / (Dt * Dt) * (Distance - Data.y) * Away / Distance;
+
+	// Air: the pressure drag of Chaos' wind model on the vertex's share of the surface, as a force.
+	if (C.Drag > 0 && Area > 0)
+	{
+		const float3 N = normalize(Normal + 1e-12);
+		const float3 Relative = (X - Start) / Dt - C.Wind;
+		const float Along = dot(Relative, N);
+		G += .5 * 1.225 * C.Drag * Area * Along * abs(Along) * N;
+	}
+	Set(V, S_RAW, G);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Stats: the free vertices' gradient scale (free_rms), one group a cloth.
+
+groupshared float Reduce[256];
+
+[numthreads(256, 1, 1)]
+void StatsCS(uint T : SV_GroupThreadID, uint Cloth : SV_GroupID)
+{
+	const FCloth C = Cloths[Cloth];
+	if (Skip(C)) return;
+	float Peak = 0;
+	for (uint V = C.First + T; V < C.First + C.Count; V += 256)
+	{
+		const float3 G = Get(V, S_RAW);
+		if ((VertexInfo[V].x & (F_VALID | F_PINNED)) == F_VALID) Peak = max(Peak, max(abs(G.x), max(abs(G.y), abs(G.z))));
+	}
+	Reduce[T] = Peak;
+	GroupMemoryBarrierWithGroupSync();
+	for (uint S = 128; S > 0; S >>= 1) { if (T < S) Reduce[T] = max(Reduce[T], Reduce[T + S]); GroupMemoryBarrierWithGroupSync(); }
+	Peak = Reduce[0];
+	GroupMemoryBarrierWithGroupSync();
+	const float Divide = Peak > 0 ? Peak : 1.;
+	float Square = 0, Free = 0;
+	for (uint V = C.First + T; V < C.First + C.Count; V += 256)
+	{
+		if ((VertexInfo[V].x & (F_VALID | F_PINNED)) != F_VALID) continue;
+		const float3 G = Get(V, S_RAW) / Divide;
+		Square += dot(G, G);
+		Free += 1;
+	}
+	Reduce[T] = Square;
+	GroupMemoryBarrierWithGroupSync();
+	for (uint S = 128; S > 0; S >>= 1) { if (T < S) Reduce[T] += Reduce[T + S]; GroupMemoryBarrierWithGroupSync(); }
+	Square = Reduce[0];
+	GroupMemoryBarrierWithGroupSync();
+	Reduce[T] = Free;
+	GroupMemoryBarrierWithGroupSync();
+	for (uint S = 128; S > 0; S >>= 1) { if (T < S) Reduce[T] += Reduce[T + S]; GroupMemoryBarrierWithGroupSync(); }
+	if (T == 0)
+	{
+		const float Rms = max(Peak * sqrt(max(Square / max(3. * Reduce[0], 1.), TINY)), TINY);
+		float4 S = ClothState[Cloth * 2];
+		ClothState[Cloth * 2] = float4(S.xyz, Rms);
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The network, one group of 96 threads for 32 vertices: thread T owns channel T of every vertex in the block.
+
+groupshared float Act[BLOCK][WIDTH];
+groupshared float Mid[BLOCK][WIDTH];
+groupshared float2 Moments[BLOCK];
+
+float Silu(float X) { return X / (1. + exp(-X)); }
+float Gelu(float X)
+{
+	// erf by Abramowitz and Stegun 7.1.26, within 1.5e-7
+	const float Z = abs(X) * .70710678;
+	const float T = 1. / (1. + .3275911 * Z);
+	const float Y = 1. - (((((1.061405429 * T - 1.453152027) * T) + 1.421413741) * T - .284496736) * T + .254829592) * T * exp(-Z * Z);
+	return .5 * X * (1. + (X < 0 ? -Y : Y));
+}
+float SoftClip(float X) { return 10. * tanh(X * .1); }
+
+// Out[v] = B[N] + sum over k of W[k][N] * Act[v][k], W stored [in][out] with Outputs columns.
+#define DENSE(Source, Out, WOffset, BOffset, Inputs, Outputs, Channel) \
+	{ \
+		const float Bias_ = Weights[(BOffset) + (Channel)]; \
+		[unroll] for (uint v_ = 0; v_ < BLOCK; ++v_) Out[v_] = Bias_; \
+		for (uint k_ = 0; k_ < (Inputs); ++k_) \
+		{ \
+			const float W_ = Weights[(WOffset) + k_ * (Outputs) + (Channel)]; \
+			[unroll] for (uint v_ = 0; v_ < BLOCK; ++v_) Out[v_] += W_ * Source[v_][k_]; \
+		} \
+	}
+
+// LayerNorm over the 96 channels of each vertex, with the norm's weight and bias (eps 1e-5 as torch's default).
+#define LAYER_NORM(X, WOffset, BOffset, T) \
+	{ \
+		[unroll] for (uint v_ = 0; v_ < BLOCK; ++v_) Mid[v_][T] = X[v_]; \
+		GroupMemoryBarrierWithGroupSync(); \
+		if (T < BLOCK) \
+		{ \
+			float Sum_ = 0, Square_ = 0; \
+			for (uint c_ = 0; c_ < WIDTH; ++c_) Sum_ += Mid[T][c_]; \
+			const float Mean_ = Sum_ / WIDTH; \
+			for (uint c_ = 0; c_ < WIDTH; ++c_) { const float D_ = Mid[T][c_] - Mean_; Square_ += D_ * D_; } \
+			Moments[T] = float2(Mean_, rsqrt(Square_ / WIDTH + 1e-5)); \
+		} \
+		GroupMemoryBarrierWithGroupSync(); \
+		const float Gain_ = Weights[(WOffset) + T], Shift_ = Weights[(BOffset) + T]; \
+		[unroll] for (uint v_ = 0; v_ < BLOCK; ++v_) X[v_] = (X[v_] - Moments[v_].x) * Moments[v_].y * Gain_ + Shift_; \
+		GroupMemoryBarrierWithGroupSync(); \
+	}
+
+[numthreads(WIDTH, 1, 1)]
+void EncodeCS(uint T : SV_GroupThreadID, uint Block : SV_GroupID)
+{
+	const uint Base = Block * BLOCK;
+	const uint Cloth = ClothOf(Base);
+	const FCloth C = Cloths[Cloth];
+	if (Skip(C)) return;
+	if (T < BLOCK)
+	{
+		// node_features: this gradient and the last one over the cloth's rms, the last update over the step scale
+		const uint V = Base + T;
+		const bool Pinned = (VertexInfo[V].x & F_PINNED) != 0;
+		const float4 Scales = ClothState[Cloth * 2];
+		const float3 Step = max(exp(Scales.xyz), TINY);
+		const float3 Raw = Get(V, S_RAW) / Scales.w;
+		const float3 Last = Pinned ? 0 : Get(V, S_LASTG) / Scales.w;
+		const float3 Update = Pinned ? 0 : Get(V, S_LASTU) / Step;
+		[unroll] for (uint I = 0; I < 3; ++I)
+		{
+			Act[T][I] = SoftClip(Raw[I]);
+			Act[T][3 + I] = SoftClip(Last[I]);
+			Act[T][6 + I] = SoftClip(Update[I]);
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+	float X[BLOCK];
+	DENSE(Act, X, ENC0_W, ENC0_B, 9, WIDTH, T);
+	GroupMemoryBarrierWithGroupSync();
+	[unroll] for (uint v = 0; v < BLOCK; ++v) Act[v][T] = Silu(X[v]);
+	GroupMemoryBarrierWithGroupSync();
+	DENSE(Act, X, ENC1_W, ENC1_B, WIDTH, WIDTH, T);
+	[unroll] for (uint v = 0; v < BLOCK; ++v) Hidden[(Base + v) * 2 * WIDTH + T] = X[v];
+	LAYER_NORM(X, NORM1_W, NORM1_B, T);
+	[unroll] for (uint v = 0; v < BLOCK; ++v) Hidden[(Base + v) * 2 * WIDTH + WIDTH + T] = X[v];
+}
+
+[numthreads(WIDTH, 1, 1)]
+void UpdateCS(uint T : SV_GroupThreadID, uint Block : SV_GroupID)
+{
+	const uint Base = Block * BLOCK;
+	const uint Cloth = ClothOf(Base);
+	const FCloth C = Cloths[Cloth];
+	if (Skip(C)) return;
+
+	// MeanGraphBlock: the mean of the normalised features over the vertex and its mesh neighbours
+	[unroll] for (uint v = 0; v < BLOCK; ++v)
+	{
+		const uint First = VertexInfo[Base + v].w, Last = VertexInfo[Base + v + 1].w;
+		float Sum = 0;
+		for (uint I = First; I < Last; ++I) Sum += Hidden[Items[I] * 2 * WIDTH + WIDTH + T];
+		Act[v][T] = Last > First ? Sum / float(Last - First) : 0;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	float X[BLOCK], Y[BLOCK];
+	DENSE(Act, Y, PROJ_W, PROJ_B, WIDTH, WIDTH, T);
+	[unroll] for (uint v = 0; v < BLOCK; ++v) X[v] = Hidden[(Base + v) * 2 * WIDTH + T] + Y[v];
+	GroupMemoryBarrierWithGroupSync();
+
+	// x + mlp(norm2(x)): 96 -> 384 (GELU) -> 96, a quarter of the hidden layer at a time
+	[unroll] for (uint v = 0; v < BLOCK; ++v) Y[v] = X[v];
+	LAYER_NORM(Y, NORM2_W, NORM2_B, T);
+	[unroll] for (uint v = 0; v < BLOCK; ++v) Act[v][T] = Y[v];
+	float Out[BLOCK];
+	{
+		const float Bias = Weights[MLP1_B + T];
+		[unroll] for (uint v = 0; v < BLOCK; ++v) Out[v] = Bias;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	for (uint Quarter = 0; Quarter < 4; ++Quarter)
+	{
+		DENSE(Act, Y, MLP0_W + Quarter * WIDTH, MLP0_B + Quarter * WIDTH, WIDTH, 4 * WIDTH, T);
+		[unroll] for (uint v = 0; v < BLOCK; ++v) Mid[v][T] = Gelu(Y[v]);
+		GroupMemoryBarrierWithGroupSync();
+		for (uint J = 0; J < WIDTH; ++J)
+		{
+			const float W = Weights[MLP1_W + (Quarter * WIDTH + J) * WIDTH + T];
+			[unroll] for (uint v = 0; v < BLOCK; ++v) Out[v] += W * Mid[v][J];
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
+	[unroll] for (uint v = 0; v < BLOCK; ++v) X[v] += Out[v];
+	LAYER_NORM(X, NORMOUT_W, NORMOUT_B, T);
+
+	// The scale head reads the mean over the cloth: leave this block's sum, then the direction head.
+	float Sum = 0;
+	[unroll] for (uint v = 0; v < BLOCK; ++v) if (VertexInfo[Base + v].x & F_VALID) Sum += X[v];
+	Pool[Block * WIDTH + T] = Sum;
+	[unroll] for (uint v = 0; v < BLOCK; ++v) Act[v][T] = X[v];
+	GroupMemoryBarrierWithGroupSync();
+	DENSE(Act, Y, DIR0_W, DIR0_B, WIDTH, WIDTH, T);
+	[unroll] for (uint v = 0; v < BLOCK; ++v) Mid[v][T] = Silu(Y[v]);
+	GroupMemoryBarrierWithGroupSync();
+	{
+		const uint v = T / 3, Axis = T % 3;
+		float D = Weights[DIR1_B + Axis];
+		for (uint K = 0; K < WIDTH; ++K) D += Weights[DIR1_W + K * 3 + Axis] * Mid[v][K];
+		State[(Base + v) * STATE_STRIDE + S_DIR][Axis] = tanh(D);
+	}
+}
+
+// The scale controller, one group a cloth: log scale += 2 tanh(head(mean) / 2) - 1.
+[numthreads(WIDTH, 1, 1)]
+void FinishCS(uint T : SV_GroupThreadID, uint Cloth : SV_GroupID)
+{
+	const FCloth C = Cloths[Cloth];
+	if (Skip(C)) return;
+	float Sum = 0;
+	for (uint B = 0; B < C.Blocks; ++B) Sum += Pool[(C.FirstBlock + B) * WIDTH + T];
+	Act[0][T] = Sum / float(C.Valid);
+	GroupMemoryBarrierWithGroupSync();
+	float H = Weights[SCALE0_B + T];
+	for (uint K = 0; K < WIDTH; ++K) H += Weights[SCALE0_W + K * WIDTH + T] * Act[0][K];
+	Mid[0][T] = Silu(H);
+	GroupMemoryBarrierWithGroupSync();
+	if (T < 3)
+	{
+		float S = Weights[SCALE1_B + T];
+		for (uint K = 0; K < WIDTH; ++K) S += Weights[SCALE1_W + K * 3 + T] * Mid[0][K];
+		const float Controller = 2. * tanh(S * .5) - 1.;
+		const float Log = max(ClothState[Cloth * 2][T] + Controller, MIN_LOG_SCALE);
+		// The update takes this scale; the history keeps it no larger than DAT's step (solver.clamp_log_scale).
+		ClothState[Cloth * 2 + 1][T] = exp(Log);
+		ClothState[Cloth * 2][T] = min(Log, C.MaxLog);
+	}
+}
+
+// Apply the update: pins hold, and no vertex moves further in one iteration than DAT would let it in free space.
+[numthreads(64, 1, 1)]
+void ApplyCS(uint V : SV_DispatchThreadID)
+{
+	if (V >= NumVertices) return;
+	const uint4 Info = VertexInfo[V];
+	const uint Cloth = Info.x & CLOTH_MASK;
+	const FCloth C = Cloths[Cloth];
+	if (Skip(C) || !(Info.x & F_VALID)) return;
+	const float3 Current = Get(V, S_CAND);
+	float3 Move = (Info.x & F_PINNED) ? lerp(Anim[V * 2].xyz, Anim[V * 2 + 1].xyz, Alpha) - Current : ClothState[Cloth * 2 + 1].xyz * Get(V, S_DIR);
+	const float Length = length(Move), Reach = exp(C.MaxLog);
+	if (!(Info.x & F_PINNED) && Length > Reach) Move *= Reach / Length;
+	Set(V, S_LASTG, Get(V, S_RAW));
+	Set(V, S_LASTU, Move);
+	Set(V, S_CAND, Current + Move);
+}
+
+// Finish the step: the candidate is the new position, the move over the step the new velocity.
+[numthreads(64, 1, 1)]
+void EndStepCS(uint V : SV_DispatchThreadID)
+{
+	if (V >= NumVertices) return;
+	const uint4 Info = VertexInfo[V];
+	const FCloth C = Cloths[Info.x & CLOTH_MASK];
+	if (!(C.Flags & C_ACTIVE) || !(Info.x & F_VALID)) return;
+	const float3 X = Get(V, S_X), Candidate = Get(V, S_CAND);
+	Set(V, S_PV, Get(V, S_V));
+	Set(V, S_V, (Candidate - X) / Dt);
+	Set(V, S_X, Candidate);
+}
+
+// Area-weighted normals, and the frame's result for the read-back.
+[numthreads(64, 1, 1)]
+void OutputCS(uint V : SV_DispatchThreadID)
+{
+	if (V >= NumVertices) return;
+	const uint4 Info = VertexInfo[V], Next = VertexInfo[V + 1];
+	float3 Normal = 0;
+	for (uint I = Info.y; I < Next.y; ++I)
+	{
+		const uint4 F = Faces[Items[I] >> 2];
+		Normal += cross(Get(F.y, S_X) - Get(F.x, S_X), Get(F.z, S_X) - Get(F.x, S_X));
+	}
+	Output[V * 2] = float4(Get(V, S_X), 1);
+	Output[V * 2 + 1] = float4(Normal / max(length(Normal), 1e-12), 0);
+}

@@ -1,0 +1,16 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1",
+	"FriendlyName": "NeDO Cloth",
+	"Description": "NVIDIA's Neural Deformable Optimizer as a cloth solver in Unreal's clothing system: cloth authored, pinned, collided and blown as for Chaos Cloth, solved on the GPU by NeDO's learned optimizer. Chaos takes over where NeDO is off.",
+	"Category": "Physics",
+	"CanContainContent": false,
+	"Modules": [
+		{ "Name": "NeDO", "Type": "Runtime", "LoadingPhase": "PostConfigInit" },
+		{ "Name": "NeDOEditor", "Type": "Editor", "LoadingPhase": "Default" }
+	],
+	"Plugins": [
+		{ "Name": "ChaosCloth", "Enabled": true }
+	]
+}

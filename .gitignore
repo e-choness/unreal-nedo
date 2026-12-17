@@ -1,5 +1,5 @@
-Binaries/
-Intermediate/
+NeDO/Binaries/
+NeDO/Intermediate/
 .src/
 *.pyc
 __pycache__/

@@ -1,7 +1,7 @@
 """Turns a NeDO checkpoint (.pt) into the plugin's weights, with Python's standard library only (no PyTorch).
 
     python Extras/checkpoint.py <checkpoint.pt> <out.nedo>       the weight file reference.py reads
-    python Extras/checkpoint.py <checkpoint.pt> --unreal <plugin>  Source/NeDO/Private/NeDOWeights.inl and Shaders/Private/NeDOLayout.ush
+    python Extras/checkpoint.py <checkpoint.pt> --unreal NeDO  the plugin's NeDOWeights.inl and NeDOLayout.ush
 
 For Unreal every Linear's weight is stored transposed ([in][out]), so that the threads of a group, one per output
 channel, read neighbouring floats; NeDOLayout.ush gives where each tensor starts.
