@@ -55,6 +55,7 @@ void FNeDOSimulation::CreateActor(USkeletalMeshComponent* InOwnerComponent, cons
 		A.Material.Thickness = Chaos->CollisionThickness * .01f;
 	}
 	A.GravityScale = GravityScale;
+	A.WindScale = Config->WindScale;
 	if (const FPointWeightMap* const Distances = A.Mesh.FindWeightMap(EWeightMapTargetCommon::MaxDistance))
 		for (float D : Distances->Values) A.MaxDistance = FMath::Max(A.MaxDistance, D);
 
@@ -254,7 +255,7 @@ void FNeDOSimulation::Simulate_AnyThread(const IClothingSimulationContext* InCon
 		Frame.Material = A.Material;
 		if (A.DetailDistance > 0 && C->ViewDistance > A.DetailDistance) Frame.Material.Iterations = FMath::Max(3, A.Material.Iterations / 2);
 		Frame.Material.Gravity = float(C->WorldGravity.Size()) * .01f * A.GravityScale;
-		Frame.Wind = NeDOSpace::ToSimVector(C->WindVelocity) * 100.f; // m/s, as Chaos reads a wind source's speed
+		Frame.Wind = NeDOSpace::ToSimVector(C->WindVelocity) * (100.f * A.WindScale); // m/s, as Chaos reads a wind source's speed
 		Frame.Reference = Reference;
 		Frame.DeltaSeconds = C->DeltaSeconds;
 		Frame.bReset = A.bReset || bTeleport;

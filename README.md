@@ -9,7 +9,8 @@ Macklin, Chen, 2026) inside Unreal's clothing system, next to Chaos Cloth.
   mesh: made from a section, painted in the Cloth Paint tool (Max Distance pins it and says how far it may stray),
   mapped onto the render mesh, with LODs. Bodies come from the clothing asset's physics asset (spheres, capsules,
   tapered capsules, boxes) and from any character lent with `AddClothCollisionSource`; wind from the scene's Wind
-  Directional Sources, gusts included (the engine gives other cloth only the steady speed); gravity, teleports and
+  Directional Sources, gusts included (the engine gives other cloth only the steady speed), scaled per asset by
+  `WindScale` for cloth that hangs sheltered or exposed; gravity, teleports and
   resets from the component. The asset keeps
   a Chaos config beside NeDO's, so Chaos simulates it wherever NeDO is off (`nedo.Enable 0`, no GPU, a server), and
   NeDO can take density, friction, thickness and gravity from it (`bUseChaosConfig`).

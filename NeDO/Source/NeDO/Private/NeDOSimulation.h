@@ -75,6 +75,7 @@ private:
 		int32 ReferenceBone = 0;
 		FNeDOMaterial Material;
 		float GravityScale = 1;
+		float WindScale = 1;
 		float SleepDistance = 0;
 		float DetailDistance = 0;
 		float MaxDistance = 0;

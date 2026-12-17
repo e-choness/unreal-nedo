@@ -64,6 +64,10 @@ public:
 	UPROPERTY(EditAnywhere, Category = "Air", meta = (ClampMin = 0))
 	float Drag = 1.f;
 
+	/** How much of the scene's wind reaches the cloth: below 1 where it hangs sheltered, indoors; above, exposed. */
+	UPROPERTY(EditAnywhere, Category = "Air", meta = (ClampMin = 0))
+	float WindScale = 1.f;
+
 	UPROPERTY(EditAnywhere, Category = "Air")
 	float GravityScale = 1.f;
 
