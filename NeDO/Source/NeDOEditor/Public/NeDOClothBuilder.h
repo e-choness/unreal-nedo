@@ -19,12 +19,10 @@ struct FSource
 	/** Painted Max Distance (cm) of a simulation vertex at its rest position in component space: 0 pins it. */
 	TFunction<float(const FVector3f& Rest)> MaxDistanceAt;
 	/**
-	 * The simulation mesh. With EdgeLength and MaxVertices 0 it is the section itself, welded. Otherwise the section is
-	 * remeshed (GeometryProcessing) into even triangles of about this length, cm, and no more than MaxVertices: NeDO was
-	 * trained on such meshes, and its cost follows the number of vertices. The render mesh follows the simulation mesh
-	 * through Unreal's render-to-simulation mapping.
+	 * The simulation mesh is the section, welded; with more than MaxVertices (and MaxVertices > 0), it is simplified
+	 * (GeometryProcessing's quadric-error edge collapse, open edges kept) down to MaxVertices, as NeDO's cost follows the
+	 * number of vertices. The render mesh follows the simulation mesh through Unreal's render-to-simulation mapping.
 	 */
-	float EdgeLength = 0;
 	int32 MaxVertices = 0;
 	/** Bodies the cloth collides with (see MakeBodies), or none. */
 	UPhysicsAsset* Bodies = nullptr;

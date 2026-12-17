@@ -71,6 +71,14 @@ public:
 	UPROPERTY(EditAnywhere, Category = "Animation", meta = (ClampMin = 0))
 	float MaxDistanceStiffness = 1.f;
 
+	// What the clothing asset precomputes for its solver: NeDO needs none of it (Chaos' config asks for its own).
+	virtual bool NeedsSelfCollisionData() const override { return false; }
+	virtual bool NeedsInverseMasses() const override { return false; }
+	virtual bool NeedsNumInfluences() const override { return false; }
+	virtual bool NeedsTethers() const override { return false; }
+	virtual float GetSelfCollisionRadius() const override { return 0.f; }
+	virtual bool TethersUseGeodesicDistance() const override { return false; }
+
 	/** Take density, friction, collision thickness and gravity scale from the asset's Chaos config, so both solvers agree. */
 	UPROPERTY(EditAnywhere, Category = "Chaos")
 	bool bUseChaosConfig = false;

@@ -4,19 +4,18 @@
 #include "ChaosCloth/ChaosClothConfig.h"
 #include "ClothingAsset.h"
 #include "DynamicMesh/DynamicMesh3.h"
-#include "DynamicMesh/DynamicMeshAABBTree3.h"
 #include "Engine/SkeletalMesh.h"
 #include "MeshConstraints.h"
 #include "MeshConstraintsUtil.h"
+#include "MeshSimplification.h"
 #include "Modules/ModuleManager.h"
 #include "NeDOClothConfig.h"
 #include "PhysicsEngine/BodySetup.h"
 #include "PhysicsEngine/PhysicsAsset.h"
 #include "PhysicsEngine/SkeletalBodySetup.h"
 #include "PointWeightMap.h"
-#include "ProjectionTargets.h"
-#include "QueueRemesher.h"
 #include "Rendering/SkeletalMeshModel.h"
+#include "SkeletalMeshClothingSystemUtilities.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogNeDOEditor, Log, All);
 
@@ -55,34 +54,24 @@ bool Weld(const FSkelMeshSection& Section, const FSkeletalMeshLODModel& Lod, TAr
 	return !OutIndices.IsEmpty();
 }
 
-/** Even triangles of about Length cm, the open edges kept where they are, the surface kept by projection onto the source. */
-void Remesh(TArray<FVector3f>& Positions, TArray<uint32>& Indices, float EdgeLength, int32 MaxVertices)
+/** At most MaxVertices points, the panel's outline kept: fewer points for the solver where the drawn mesh has more than it needs. */
+void Simplify(TArray<FVector3f>& Positions, TArray<uint32>& Indices, int32 MaxVertices)
 {
+	if (MaxVertices <= 0 || Positions.Num() <= MaxVertices) return;
 	FDynamicMesh3 Mesh;
 	for (const FVector3f& P : Positions) Mesh.AppendVertex(FVector3d(P));
-	double Area = 0;
 	for (int32 T = 0; T < Indices.Num(); T += 3)
-	{
-		if (Mesh.AppendTriangle(Indices[T], Indices[T + 1], Indices[T + 2]) < 0) continue; // a non-manifold fold: leave it out
-		Area += .5 * FVector3d::CrossProduct(FVector3d(Positions[Indices[T + 1]] - Positions[Indices[T]]), FVector3d(Positions[Indices[T + 2]] - Positions[Indices[T]])).Size();
-	}
-	double Length = EdgeLength;
-	if (MaxVertices > 0) Length = FMath::Max(Length, FMath::Sqrt(1.155 * Area / MaxVertices)); // a regular net of edge L holds 1.155 A / L² vertices
-	if (Length <= 0) return;
+		Mesh.AppendTriangle(Indices[T], Indices[T + 1], Indices[T + 2]); // a non-manifold fold is left out
 
-	FDynamicMesh3 Source(Mesh);
-	FDynamicMeshAABBTree3 Tree(&Source);
-	FMeshProjectionTarget Target(&Source, &Tree);
-	FQueueRemesher Remesher(&Mesh);
+	// Edges collapsed where they change the shape least (quadric error), down to the budget. Open edges stay open
+	// edges and keep their corners, so a pennant stays a pennant and a tie a strip; a remesher, which aims for even
+	// triangles, folds such narrow panels away.
+	FQEMSimplification Simplifier(&Mesh);
 	FMeshConstraints Constraints;
-	FMeshConstraintsUtil::ConstrainAllBoundariesAndSeams(Constraints, Mesh, EEdgeRefineFlags::SplitsOnly, EEdgeRefineFlags::NoConstraint, EEdgeRefineFlags::NoConstraint, true, false);
-	Remesher.SetExternalConstraints(MoveTemp(Constraints));
-	Remesher.SetProjectionTarget(&Target);
-	Remesher.ProjectionMode = FRemesher::ETargetProjectionMode::AfterRefinement;
-	Remesher.SetTargetEdgeLength(Length);
-	Remesher.bPreventNormalFlips = true;
-	Remesher.SmoothSpeedT = .5;
-	Remesher.FastestRemesh();
+	FMeshConstraintsUtil::ConstrainAllBoundariesAndSeams(Constraints, Mesh, EEdgeRefineFlags::NoFlip, EEdgeRefineFlags::NoConstraint, EEdgeRefineFlags::NoConstraint, true, false, true);
+	Simplifier.SetExternalConstraints(MoveTemp(Constraints));
+	Simplifier.bPreventTinyTriangles = true;
+	Simplifier.SimplifyToVertexCount(MaxVertices);
 	Mesh.CompactInPlace();
 
 	Positions.Reset(Mesh.VertexCount());
@@ -107,8 +96,8 @@ UClothingAssetCommon* NeDOCloth::Make(USkeletalMesh* Mesh, const FSource& Source
 	TArray<FVector3f> Positions;
 	TArray<uint32> Indices;
 	if (!Weld(Section, Lod, Positions, Indices)) return nullptr;
-	const int32 Welded = Positions.Num();
-	if (Source.EdgeLength > 0 || Source.MaxVertices > 0) Remesh(Positions, Indices, Source.EdgeLength, Source.MaxVertices);
+	const int32 Drawn = Section.SoftVertices.Num(), Welded = Positions.Num();
+	Simplify(Positions, Indices, Source.MaxVertices);
 	if (Indices.IsEmpty()) return nullptr;
 
 	// The cloth asset, as the editor's "Create Clothing Data from Section" makes it, from this simulation mesh.
@@ -157,12 +146,14 @@ UClothingAssetCommon* NeDOCloth::Make(USkeletalMesh* Mesh, const FSource& Source
 	Asset->InvalidateFlaggedCachedData(EClothingCachedDataFlagsCommon::All);
 
 	Mesh->AddClothingAsset(Asset);
-	if (!Asset->BindToSkeletalMesh(Mesh, Source.LodIndex, Source.SectionIndex, 0))
+	// Bound as the Skeletal Mesh Editor binds it: also in the section's user data, which outlives a rebuild of the mesh.
+	FString Error;
+	if (!FSkeletalMeshClothingSystemUtilities::AssignClothingToSection(Mesh, Asset, Source.LodIndex, Source.SectionIndex, 0, &Error))
 	{
-		UE_LOG(LogNeDOEditor, Warning, TEXT("%s: the cloth %s did not bind to section %d"), *Mesh->GetName(), *Name, Source.SectionIndex);
+		UE_LOG(LogNeDOEditor, Warning, TEXT("%s: the cloth %s did not bind to section %d: %s"), *Mesh->GetName(), *Name, Source.SectionIndex, *Error);
 		return nullptr;
 	}
-	UE_LOG(LogNeDOEditor, Display, TEXT("%s: cloth %s, %d vertices simulated (%d drawn), %d triangles"), *Mesh->GetName(), *Name, Positions.Num(), Welded, Indices.Num() / 3);
+	UE_LOG(LogNeDOEditor, Display, TEXT("%s: cloth %s, %d vertices simulated (%d drawn, %d welded), %d triangles"), *Mesh->GetName(), *Name, Positions.Num(), Drawn, Welded, Indices.Num() / 3);
 	return Asset;
 }
 
