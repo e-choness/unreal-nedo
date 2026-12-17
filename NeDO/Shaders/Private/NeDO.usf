@@ -7,7 +7,7 @@
 #include "NeDOLayout.ush"
 
 #define WIDTH 96
-#define BLOCK 32          // vertices per group in the network passes; every cloth is padded to a whole block
+#define BLOCK 8           // vertices per group in the network passes; every cloth is padded to a whole block
 #define TINY 1.17549435e-38
 #define MIN_LOG_SCALE -20.
 
@@ -347,7 +347,8 @@ void StatsCS(uint T : SV_GroupThreadID, uint Cloth : SV_GroupID)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The network, one group of 96 threads for 32 vertices: thread T owns channel T of every vertex in the block.
+// The network, one group of 96 threads for BLOCK vertices: thread T owns channel T of every vertex in the block.
+// Small blocks keep the GPU busy when few cloths are awake; the weights are read from cache once a block.
 
 // Channels four to a float4: one read of shared memory feeds four multiply-adds.
 groupshared float4 Act[BLOCK][WIDTH / 4];
@@ -493,6 +494,7 @@ void UpdateCS(uint T : SV_GroupThreadID, uint Block : SV_GroupID)
 	DENSE(Act, Y, DIR0_W, DIR0_B, WIDTH, WIDTH, T);
 	[unroll] for (uint v = 0; v < BLOCK; ++v) CH(Mid, v, T) = Silu(Y[v]);
 	GroupMemoryBarrierWithGroupSync();
+	if (T < BLOCK * 3)
 	{
 		const uint v = T / 3, Axis = T % 3;
 		float D = Weights[DIR1_B + Axis];

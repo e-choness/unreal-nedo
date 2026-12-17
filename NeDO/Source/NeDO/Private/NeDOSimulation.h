@@ -11,7 +11,7 @@ class FNeDOContext final : public FClothingSimulationContextCommon
 {
 public:
 	float ViewDistance = 0;
-	/** Drawn in the last moments: cloth nobody sees rests. */
+	/** In a player's view, or was a moment ago: cloth nobody sees rests. */
 	bool bSeen = true;
 	/** Bodies lent by other components (AddClothCollisionSource) or found around it, in component space. */
 	TArray<FNeDOShape> External;
@@ -37,6 +37,12 @@ protected:
 	virtual void FillContextAndPrepareTick(const USkeletalMeshComponent* InComponent, float InDeltaTime, IClothingSimulationContext* InOutContext, bool bIsInitialization, bool bForceTeleportResetOnly) override;
 	virtual void Initialize() override {}
 	virtual void Shutdown() override { Actors.Reset(); }
+	/** Swells the context's wind by the wind sources' gusts. */
+	static void Gust(const USkeletalMeshComponent* InComponent, FNeDOContext& Context);
+	/** Whether a player looks towards the cloth, or did a moment ago. */
+	bool IsSeen(const USkeletalMeshComponent* InComponent);
+	double LastSeen = -1e9;
+
 	virtual bool ShouldSimulateLOD(int32 OwnerLODIndex) const override;
 	virtual void Simulate_AnyThread(const IClothingSimulationContext* InContext) override;
 	virtual void ForceClothNextUpdateTeleportAndReset_AnyThread() override;
@@ -70,6 +76,7 @@ private:
 		FNeDOMaterial Material;
 		float GravityScale = 1;
 		float SleepDistance = 0;
+		float DetailDistance = 0;
 		float MaxDistance = 0;
 		TArray<FCollider> Colliders;
 		bool bReset = true;

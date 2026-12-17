@@ -16,12 +16,11 @@
 
 #include "NeDOWeights.inl"
 
-DECLARE_LOG_CATEGORY_EXTERN(LogNeDO, Log, All);
 DEFINE_LOG_CATEGORY(LogNeDO);
 
 namespace
 {
-constexpr uint32 Block = 32;             // vertices per group in the network passes (BLOCK in NeDO.usf)
+constexpr uint32 Block = 8;              // vertices per group in the network passes (BLOCK in NeDO.usf)
 constexpr uint32 Width = 96;
 constexpr uint32 StateStride = 13;       // float4s of state a vertex (STATE_STRIDE)
 const float MaxLog = FMath::Loge(.5f * .85f * .02f); // DAT's single-step radius for its default query radius and gamma
@@ -382,7 +381,7 @@ void FNeDOGPU::Run(FRHICommandListImmediate& RHICmdList, TArray<FEntry>&& Entrie
 	TArray<FVector4f> Anim, Shapes;
 	Anim.SetNumZeroed(NumVertices * 2);
 	float DeltaSeconds = 0, Rate = 30;
-	uint32 Iterations = 0;
+	uint32 Iterations = 0, Awake = 0, AwakeWork = 0;
 	const int32 Override = CVarIterations.GetValueOnRenderThread();
 	for (int32 C = 0; C < Entries.Num(); ++C)
 	{
@@ -421,6 +420,8 @@ void FNeDOGPU::Run(FRHICommandListImmediate& RHICmdList, TArray<FEntry>&& Entrie
 			DeltaSeconds = FMath::Max(DeltaSeconds, F->DeltaSeconds);
 			Rate = FMath::Max(Rate, M.SubstepRate);
 			Iterations = FMath::Max<uint32>(Iterations, G.Iterations);
+			Awake += S.Valid;
+			AwakeWork += S.Valid * G.Iterations;
 		}
 	}
 	if (Shapes.IsEmpty()) Shapes.SetNumZeroed(6);
@@ -457,8 +458,10 @@ void FNeDOGPU::Run(FRHICommandListImmediate& RHICmdList, TArray<FEntry>&& Entrie
 	};
 	auto Nothing = [](FNeDOParameters&) {};
 
-	const float Frame = FMath::Min(DeltaSeconds, 1.f / 20.f);
-	const int32 Substeps = Frame > 0 ? FMath::Clamp(FMath::CeilToInt(Frame * Rate - 1e-3f), 1, 8) : 0;
+	// A slow frame must not make the next one slower: past 1/30 s the cloth runs behind the clock (as Chaos does past
+	// its MaxPhysicsDelta), and no more than two substeps, each at most 1/60 s, where NeDO's network stays stable.
+	const float Frame = FMath::Min(DeltaSeconds, 1.f / 30.f);
+	const int32 Substeps = Frame > 0 ? FMath::Clamp(FMath::CeilToInt(Frame * Rate - 1e-3f), 1, 2) : 0;
 	const float Dt = Substeps ? Frame / Substeps : 0;
 	for (int32 Step = 0; Step < Substeps; ++Step)
 	{
@@ -495,7 +498,7 @@ void FNeDOGPU::Run(FRHICommandListImmediate& RHICmdList, TArray<FEntry>&& Entrie
 		Free->bBusy = true;
 	}
 	if (CVarLog.GetValueOnRenderThread())
-		UE_LOG(LogNeDO, Log, TEXT("NeDO: %d cloths, %u vertices, %d substeps of %.2f ms, %u iterations"), Slots.Num(), NumVertices, Substeps, Dt * 1000, Iterations);
+		UE_LOG(LogNeDO, Log, TEXT("NeDO: %d cloths, %u vertices, %u awake, %d substeps of %.2f ms, %u iterations (%.1f a vertex)"), Slots.Num(), NumVertices, Awake, Substeps, Dt * 1000, Iterations, Awake ? float(AwakeWork) / Awake : 0.f);
 	} // the scope ends before the graph runs
 	Graph.Execute();
 }

@@ -26,6 +26,10 @@ public:
 	UPROPERTY(EditAnywhere, Category = "NeDO", meta = (ClampMin = 30, ClampMax = 600, Units = "Hz"))
 	float SubstepRate = 120.f;
 
+	/** Farther than this from every view, the cloth takes half the iterations. */
+	UPROPERTY(EditAnywhere, Category = "NeDO", meta = (ClampMin = 0, Units = "cm"))
+	float DetailDistance = 600.f;
+
 	/** Farther than this from every view, the cloth rests where it is. */
 	UPROPERTY(EditAnywhere, Category = "NeDO", meta = (ClampMin = 0, Units = "cm"))
 	float SleepDistance = 4000.f;

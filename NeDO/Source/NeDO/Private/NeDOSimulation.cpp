@@ -1,13 +1,16 @@
 #include "NeDOSimulation.h"
 
+#include "Camera/PlayerCameraManager.h"
 #include "ChaosCloth/ChaosClothConfig.h"
 #include "ClothingAsset.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/World.h"
+#include "GameFramework/PlayerController.h"
 #include "NeDOClothConfig.h"
 #include "PhysicsEngine/PhysicsAsset.h"
 #include "PhysicsEngine/SkeletalBodySetup.h"
+#include "SceneInterface.h"
 #include "Utils/ClothingMeshUtils.h"
 
 namespace
@@ -26,7 +29,11 @@ void FNeDOSimulation::CreateActor(USkeletalMeshComponent* InOwnerComponent, cons
 {
 	const UClothingAssetCommon* const Asset = Cast<UClothingAssetCommon>(InAsset);
 	const UNeDOClothConfig* const Config = Asset ? Asset->GetClothConfig<UNeDOClothConfig>() : nullptr;
-	if (!Config || Asset->LodData.IsEmpty()) return;
+	if (!Config || Asset->LodData.IsEmpty())
+	{
+		UE_LOG(LogNeDO, Warning, TEXT("NeDO: %s has no NeDO config; not simulated"), *GetNameSafe(InAsset));
+		return;
+	}
 
 	FActor& A = Actors.AddDefaulted_GetRef();
 	A.SimDataIndex = SimDataIndex;
@@ -35,6 +42,7 @@ void FNeDOSimulation::CreateActor(USkeletalMeshComponent* InOwnerComponent, cons
 	A.ReferenceBone = Asset->ReferenceBoneIndex;
 	A.MeshLod = FMath::Max(0, Asset->LodMap.IndexOfByKey(0));
 	A.SleepDistance = Config->SleepDistance;
+	A.DetailDistance = Config->DetailDistance;
 
 	float Density = Config->Density, GravityScale = Config->GravityScale;
 	A.Material = FNeDOMaterial::From(*Config, GravityScale);
@@ -87,9 +95,57 @@ void FNeDOSimulation::FillContextAndPrepareTick(const USkeletalMeshComponent* In
 		for (const FVector& View : World->ViewLocationsRenderedLastFrame)
 			Context->ViewDistance = FMath::Min<float>(Context->ViewDistance, FMath::Max(0., FVector::Dist(View, Here) - InComponent->Bounds.SphereRadius));
 	}
-	Context->bSeen = InComponent->WasRecentlyRendered(.5f);
+	Context->bSeen = IsSeen(InComponent);
+	Gust(InComponent, *Context);
 	Context->External = External;
 	if (bForceTeleportResetOnly) ForceClothNextUpdateTeleportAndReset_AnyThread();
+}
+
+void FNeDOSimulation::Gust(const USkeletalMeshComponent* InComponent, FNeDOContext& Context)
+{
+	// The engine hands cloth a wind source's steady speed only; its gust amounts are left to foliage. Here they swell the
+	// wind as slow noise that travels downwind, so panels along the wind's way take a gust one after another.
+	const UWorld* const World = InComponent->GetWorld();
+	if (!World || !World->Scene || Context.WindVelocity.IsNearlyZero()) return;
+	FVector Direction;
+	float Speed, MinGust, MaxGust;
+	World->Scene->GetWindParameters_GameThread(InComponent->Bounds.Origin, Direction, Speed, MinGust, MaxGust);
+	if (MaxGust <= 0 || Speed <= 0) return;
+	const double Delay = InComponent->Bounds.Origin.Dot(Direction) * .01 / Speed; // seconds for the air to get here
+	const double T = World->GetTimeSeconds() - Delay;
+	const float Swell = FMath::Clamp(.5f + .35f * FMath::PerlinNoise1D(float(T * .23)) + .25f * FMath::PerlinNoise1D(float(T * .91 + 17.)), 0.f, 1.f);
+	Context.WindVelocity *= 1. + FMath::Lerp(MinGust, MaxGust, Swell);
+}
+
+bool FNeDOSimulation::IsSeen(const USkeletalMeshComponent* InComponent)
+{
+	// Ray tracing marks every moving mesh near a view as rendered on screen (r.RayTracing.DynamicGeometryLastRenderTimeUpdateDistance),
+	// and shadows mark it rendered too, so WasRecentlyRendered says little here. A cloth is seen when its bounds cross a
+	// player's view cone, or was in the last half second, so a glance away does not stop it mid-swing.
+	const UWorld* const World = InComponent->GetWorld();
+	if (!World) return true;
+	const double Now = World->GetTimeSeconds();
+	bool bAnyCamera = false;
+	for (FConstPlayerControllerIterator It = World->GetPlayerControllerIterator(); It; ++It)
+	{
+		const APlayerController* const Player = It->Get();
+		const APlayerCameraManager* const Camera = Player ? Player->PlayerCameraManager.Get() : nullptr;
+		if (!Camera || !Player->IsLocalController()) continue;
+		bAnyCamera = true;
+		const FMinimalViewInfo& View = Camera->GetCameraCacheView();
+		const FVector Offset = InComponent->Bounds.Origin - View.Location;
+		const double Distance = Offset.Size(), Radius = InComponent->Bounds.SphereRadius;
+		const double Aspect = View.AspectRatio > 0 ? View.AspectRatio : 16. / 9.;
+		const double Half = FMath::Atan(FMath::Tan(FMath::DegreesToRadians(View.FOV * .5)) * FMath::Sqrt(1 + 1 / (Aspect * Aspect)));
+		if (Distance <= Radius
+			|| FMath::Acos(FMath::Clamp(Offset.Dot(View.Rotation.Vector()) / Distance, -1., 1.)) <= Half + FMath::Asin(FMath::Min(1., Radius / Distance)))
+		{
+			LastSeen = Now;
+			return true;
+		}
+	}
+	if (!bAnyCamera) return InComponent->WasRecentlyRendered(.5f);
+	return Now - LastSeen < .5;
 }
 
 bool FNeDOSimulation::ShouldSimulateLOD(int32 OwnerLODIndex) const
@@ -196,8 +252,9 @@ void FNeDOSimulation::Simulate_AnyThread(const IClothingSimulationContext* InCon
 		}
 
 		Frame.Material = A.Material;
+		if (A.DetailDistance > 0 && C->ViewDistance > A.DetailDistance) Frame.Material.Iterations = FMath::Max(3, A.Material.Iterations / 2);
 		Frame.Material.Gravity = float(C->WorldGravity.Size()) * .01f * A.GravityScale;
-		Frame.Wind = NeDOSpace::ToSimVector(C->WindVelocity);
+		Frame.Wind = NeDOSpace::ToSimVector(C->WindVelocity) * 100.f; // m/s, as Chaos reads a wind source's speed
 		Frame.Reference = Reference;
 		Frame.DeltaSeconds = C->DeltaSeconds;
 		Frame.bReset = A.bReset || bTeleport;
@@ -205,6 +262,11 @@ void FNeDOSimulation::Simulate_AnyThread(const IClothingSimulationContext* InCon
 		A.bReset = false;
 		A.Cloth->Submit(MoveTemp(Frame));
 	}
+}
+
+namespace
+{
+TAutoConsoleVariable<int32> CVarStats(TEXT("nedo.Stats"), 0, TEXT("NeDO: every half second, log how far each simulated cloth hangs from its rest pose (cm), the farthest point and the mean."));
 }
 
 void FNeDOSimulation::AppendSimulationData(TMap<int32, FClothSimulData>& InOutData, const USkeletalMeshComponent* OwnerComponent, const USkinnedMeshComponent* OverrideComponent) const
@@ -237,6 +299,17 @@ void FNeDOSimulation::AppendSimulationData(TMap<int32, FClothSimulData>& InOutDa
 			{
 				Data.Positions[I] = FVector3f(Result.Reference.InverseTransformPosition(NeDOSpace::FromSim(Result.Positions[I], A.Cloth->Origin)));
 				Data.Normals[I] = FVector3f(Result.Reference.InverseTransformVectorNoScale(NeDOSpace::FromSimVector(Result.Normals[I])));
+			}
+			if (CVarStats.GetValueOnGameThread() && GFrameCounter % 30 == 0)
+			{
+				float Far = 0, Sum = 0;
+				for (int32 I = 0; I < A.AnimLocal.Num(); ++I)
+				{
+					const float D = FVector3f::Dist(Data.Positions[I], A.AnimLocal[I]);
+					Far = FMath::Max(Far, D);
+					Sum += D;
+				}
+				UE_LOG(LogTemp, Display, TEXT("NeDO stats: %s %.2f cm farthest, %.2f mean"), *GetNameSafe(OwnerComponent->GetSkeletalMeshAsset()), Far, Sum / A.AnimLocal.Num());
 			}
 		}
 		else

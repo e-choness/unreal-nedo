@@ -5,6 +5,8 @@
 struct FClothPhysicalMeshData;
 class UNeDOClothConfig;
 
+DECLARE_LOG_CATEGORY_EXTERN(LogNeDO, Log, All);
+
 /**
  * NeDO works in its own frame: metres, y up. Unreal's (X, Y, Z) centimetres become (X, Z, Y) / 100 around an origin
  * near the cloth, so that the GPU's floats stay small. The swap is a reflection, which the energies do not mind.
